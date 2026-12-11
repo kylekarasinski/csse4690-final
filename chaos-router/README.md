@@ -1,40 +1,40 @@
 # Chaos Router
-
+ 
 The primary router is an IPv4 Layer-3 forwarder using Linux NFQUEUE. `router/chaos.py`
 owns packet verdicts and logging; `router/effects.py` contains Kyle's per-packet
 loss, delay, and jitter decision function. [old/backup/mim.py](../old/backup/mim.py)
 is the UDP proxy fallback, not the primary router.
-
+ 
 ## Local namespace test
-
-On CachyOS/Arch, install the system tools and NFQUEUE headers first, then the
-Python dependencies in the project virtual environment:
-
+ 
+On CachyOS/Arch, install `iproute2`, `iptables`, and `iputils`, then install
+`NetfilterQueue` in the project virtual environment. From this directory run:
+ 
 ```bash
 sudo pacman -S --needed iproute2 iptables iputils libnetfilter_queue
 python -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 sudo ./scripts/test_namespaces.sh
 ```
-
-The test creates isolated client, router, and server network namespaces, with a
-direct client/server management veth for reports. It sends pings and hashed UDP
-and TCP messages through NFQUEUE, verifies live control and reports, checks the
-router log and counter, then removes the namespaces. It requires root
-privileges but does not change the host's network interfaces or firewall rules.
-
+ 
+The test creates isolated client, router, and server network namespaces, sends
+three pings through NFQUEUE, changes the live loss setting over the TCP control
+port, verifies the next ping is dropped, checks the router log and counter, then
+removes the namespaces. It requires root privileges but does not change the
+host's network interfaces or firewall rules.
+ 
 Run the unit tests without root:
-
+ 
 ```bash
 .venv/bin/python -m unittest -v test_chaos.py
 ```
-
+ 
 ## Run on a router VM
-
+ 
 Configure the data interfaces and routes as described in
 [`../Chaos Router Project Plan.md`](../Chaos%20Router%20Project%20Plan.md), then
 install the forwarding rule and start the queue program:
-
+ 
 ```bash
 sudo ./scripts/setup_router.sh
 sudo .venv/bin/python chaos.py --control-host ROUTER_MGMT_IP --log /tmp/chaos-router.jsonl
@@ -50,9 +50,9 @@ SACK and timestamps on both endpoints, and start with `--resize`:
 sudo BIDIRECTIONAL=1 ./scripts/setup_router.sh
 sudo .venv/bin/python chaos.py --control-host ROUTER_MGMT_IP --resize --log /tmp/chaos-router.jsonl
 ```
-
+ 
 The process accepts control commands over TCP port 9003 by default. For example:
-
+ 
 ```bash
 printf '%s\n' '{"cmd":"loss","value":20}' | nc ROUTER_MGMT_IP 9003
 printf '%s\n' '{"cmd":"stats"}' | nc ROUTER_MGMT_IP 9003
