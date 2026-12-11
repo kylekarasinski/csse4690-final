@@ -13,6 +13,7 @@ from typing import Any
 
 from .control import ControlServer
 from .log import RouterLog
+from .packet import TCPResizeTracker, packet_details
 from .state import RouterState
 
 
@@ -91,13 +92,40 @@ class PacketScheduler:
 			self._state.record("passed")
 
 
-def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog):
+def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog, tcp_tracker: TCPResizeTracker | None = None):
 	"""Build the per-packet NFQUEUE callback, closed over shared state, scheduler, and log."""
 	def handle(packet: Any) -> None:
 		# "seen" returns this packet's sequence number among all packets seen.
 		seen = state.record("seen")
+		filter_active = bool(state.filter_settings())
+		matches = True
+		if state.intercept_enabled() or filter_active:
+			details = packet_details(packet)
+			matches = state.packet_matches_filter(details.get("protocol"), details.get("src_port"), details.get("dst_port"))
+		if matches and state.intercept_enabled():
+			packet_id = state.hold(packet, seen)
+			if packet_id is not None:
+				router_log.write(packet, "intercepted", seen=seen)
+				return
+			packet.accept()
+			state.record("passed")
+			router_log.write(packet, "passed", seen=seen)
+			return
+		if tcp_tracker is not None:
+			try:
+				tcp_tracker.rewrite_packet(packet)
+			except ValueError:
+				packet.drop()
+				state.record("dropped")
+				router_log.write(packet, "dropped", seen=seen)
+				return
+		if matches and state.consume_drop():
+			packet.drop()
+			state.record("dropped")
+			router_log.write(packet, "dropped", seen=seen)
+			return
 		# decide() returns None => drop, a positive float => delay (seconds), 0 => pass.
-		delay_seconds = state.decide()
+		delay_seconds = state.decide() if matches else 0
 		if delay_seconds is None:
 			# Log before the verdict: the payload (and its run/seq) may be gone after it.
 			router_log.write(packet, "dropped", seen=seen)
@@ -121,7 +149,7 @@ def print_stats(state: RouterState) -> None:
 	print(json.dumps(state.stats(), sort_keys=True), flush=True)
 
 
-def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = None, control_host: str = "0.0.0.0", control_port: int = 9003) -> None:
+def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = None, control_host: str = "127.0.0.1", control_port: int = 9003, checksum_mode: str = "fix", resize_enabled: bool = False, max_held_packets: int = 256) -> None:
 	"""Run the router until SIGINT/SIGTERM: bind the queue, start the control server, process packets."""
 	# Imported lazily so the module can load (e.g. for tests/--help) without the binding installed.
 	try:
@@ -129,7 +157,14 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 	except ImportError as exc:
 		raise RuntimeError("NetfilterQueue is not installed in this Python environment. Install the Python binding and libnetfilter_queue on the router.") from exc
 
-	state = RouterState()
+	state = RouterState(max_held_packets)
+	try:
+		import scapy.layers.inet  # noqa: F401
+		tcp_tracker: TCPResizeTracker | None = TCPResizeTracker()
+	except ImportError as exc:
+		if resize_enabled:
+			raise RuntimeError("--resize requires Scapy; install requirements.txt") from exc
+		tcp_tracker = None
 	router_log = RouterLog(log_path)
 	queue = NetfilterQueue()
 	scheduler = PacketScheduler(state, router_log)
@@ -153,10 +188,10 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 	signal.signal(signal.SIGUSR1, lambda _signum, _frame: print_stats(state))
 
 	try:
-		queue.bind(queue_num, make_callback(state, scheduler, router_log), max_len=queue_maxlen)
+		queue.bind(queue_num, make_callback(state, scheduler, router_log, tcp_tracker), max_len=queue_maxlen)
 		bound = True
 		# Control server runs in a daemon thread so it can't block process exit.
-		control_server = ControlServer((control_host, control_port), state)
+		control_server = ControlServer((control_host, control_port), state, router_log, stopping, checksum_mode, tcp_tracker, resize_enabled)
 		control_thread = threading.Thread(target=control_server.serve_forever, name="control-server", daemon=True)
 		control_thread.start()
 
@@ -169,13 +204,25 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 			queue.run(block=False)
 			stopping.wait(0.01)
 	finally:
-		# Cleanup order: stop the control server, flush the scheduler (accepting
-		# any still-delayed packets), unbind the queue, then print final stats.
+		# Cleanup order: stop control, flush delayed and intercepted packets,
+		# unbind the queue, then print final stats.
 		if control_server is not None and control_thread is not None:
 			control_server.shutdown()
 			control_server.server_close()
 			control_thread.join()
 		scheduler.close()
+		for _packet_id, held in state.take_all_held():
+			try:
+				if tcp_tracker is not None:
+					tcp_tracker.rewrite_packet(held.packet)
+			except (ValueError, RuntimeError):
+				held.packet.drop()
+				state.record("dropped")
+				router_log.write(held.packet, "dropped", seen=held.seen)
+			else:
+				held.packet.accept()
+				state.record("passed")
+				router_log.write(held.packet, "passed", seen=held.seen)
 		if bound:
 			queue.unbind()
 		print_stats(state)
@@ -186,11 +233,11 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
 	parser.add_argument("--queue-num", type=int, default=0)
 	parser.add_argument("--queue-maxlen", type=int, default=4096)
 	parser.add_argument("--log", default="/tmp/chaos-router.jsonl")
-	parser.add_argument("--control-host", default="0.0.0.0")
+	parser.add_argument("--control-host", default="127.0.0.1", help="Control bind address (use a trusted management IP for remote control)")
 	parser.add_argument("--control-port", type=int, default=9003)
-	# --checksum and --resize are parsed but not yet passed to run(); placeholders for later milestones.
-	parser.add_argument("--checksum", choices=("fix", "break"), default="fix", help="Used by the future packet-editing milestone")
-	parser.add_argument("--resize", action="store_true", help="Enable length-changing TCP edits in a later milestone")
+	parser.add_argument("--max-held-packets", type=int, default=256)
+	parser.add_argument("--checksum", choices=("fix", "break"), default="fix", help="Recompute or preserve the UDP checksum after editing")
+	parser.add_argument("--resize", action="store_true", help="Request length-changing TCP edits (currently unsupported)")
 	return parser.parse_args(argv)
 
 
@@ -198,7 +245,7 @@ def main(argv: Iterable[str] | None = None) -> int:
 	"""CLI entry point. Returns a process exit code (0 ok, 1 on runtime/setup error)."""
 	args = parse_args(argv)
 	try:
-		run(args.queue_num, args.queue_maxlen, args.log, args.control_host, args.control_port)
+		run(args.queue_num, args.queue_maxlen, args.log, args.control_host, args.control_port, args.checksum, args.resize, args.max_held_packets)
 	except RuntimeError as exc:
 		print(f"error: {exc}", file=sys.stderr)
 		return 1

@@ -11,6 +11,9 @@ On CachyOS/Arch, install `iproute2`, `iptables`, and `iputils`, then install
 `NetfilterQueue` in the project virtual environment. From this directory run:
  
 ```bash
+sudo pacman -S --needed iproute2 iptables iputils libnetfilter_queue
+python -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 sudo ./scripts/test_namespaces.sh
 ```
  
@@ -34,7 +37,18 @@ install the forwarding rule and start the queue program:
  
 ```bash
 sudo ./scripts/setup_router.sh
-sudo .venv/bin/python chaos.py --log /tmp/chaos-router.jsonl
+sudo .venv/bin/python chaos.py --control-host ROUTER_MGMT_IP --log /tmp/chaos-router.jsonl
+```
+
+The control server binds to loopback by default. Set `--control-host` to the
+router's trusted management address for remote control; do not expose this
+unauthenticated command socket to an untrusted network. For TCP resize, configure
+both queue directions with `BIDIRECTIONAL=1` for setup and teardown, disable TCP
+SACK and timestamps on both endpoints, and start with `--resize`:
+
+```bash
+sudo BIDIRECTIONAL=1 ./scripts/setup_router.sh
+sudo .venv/bin/python chaos.py --control-host ROUTER_MGMT_IP --resize --log /tmp/chaos-router.jsonl
 ```
  
 The process accepts control commands over TCP port 9003 by default. For example:
@@ -43,47 +57,54 @@ The process accepts control commands over TCP port 9003 by default. For example:
 printf '%s\n' '{"cmd":"loss","value":20}' | nc ROUTER_MGMT_IP 9003
 printf '%s\n' '{"cmd":"stats"}' | nc ROUTER_MGMT_IP 9003
 ```
- 
-The `loss` command takes a percentage; `delay` and `jitter` values are
-milliseconds. The older `{"cmd":"set","loss":0.2}` form is also accepted for
-compatibility with the UDP proxy control client. `SIGINT`/`SIGTERM` stop the
-queue cleanly and release packets waiting on a delay timer.
- 
-This implementation covers passthrough, packet counting/logging, and the
-existing loss/delay/jitter effects. Interception, packet editing, TCP sequence
-rewriting, and `--resize` remain later milestones.
- 
-## Test apps and analysis
- 
-`apps/server.py` (vm2) receives UDP on 5000 and TCP on 5001, checks each message's
-SHA-256, logs it, and pushes `GOOD`/`BAD` reports to the client on TCP 5002 (bind
-that to the management address with `--report-host`). `apps/client.py` (vm1) sends
-numbered, timestamped, hashed messages and prints the report for each one, or
-`NO REPORT` after `--timeout` seconds, then asks the server for a run summary.
- 
-```bash
-# vm2
-python apps/server.py --report-host 10.0.9.3 --log logs/server.jsonl
-# vm1
-python apps/client.py --proto udp --server 10.0.2.2 --report-server 10.0.9.3 --label loss=10 --log logs/client.jsonl
-python apps/client.py --proto tcp --server 10.0.2.2 --report-server 10.0.9.3 --label loss=10 --log logs/client.jsonl
+
+The control socket accepts newline-delimited JSON. `loss` takes a percentage;
+`delay` and `jitter` values are milliseconds. `{"cmd":"set","loss":0.2}` is
+also accepted for compatibility with the UDP proxy control client. Example
+commands for interception and editing:
+
+```json
+{"cmd":"filter","proto":"udp","port":5000}
+{"cmd":"intercept"}
+{"cmd":"list"}
+{"cmd":"show","id":1}
+{"cmd":"edit","id":1,"payload":"replacement message"}
+{"cmd":"release","id":1}
+{"cmd":"drop","id":2}
+{"cmd":"release","id":"all"}
+{"cmd":"quit"}
 ```
- 
-The router log now records each packet's protocol, ports, TCP flags and the
-app's `run` and `seq` values, so the three logs can be joined:
- 
+
+`drop` also accepts `{"cmd":"drop","value":5}` or
+`{"cmd":"drop","value":"2s"}` to drop matching packets by count or time.
+An empty `filter` command clears the current filter. Filters apply to effects
+and interception. UDP payload editing supports fixed or changed length. TCP
+payload edits use the same commands; length-changing edits require `--resize`,
+the initial SYN to have been observed, and non-overlapping segments in sequence
+order. Exact retransmissions get the recorded replacement. Resize rejects
+connections that negotiated SACK or timestamps; disable both on each endpoint.
+Use `--checksum break` to make the edited transport checksum invalid, or the
+default `fix` to recompute it. Held packets are capped at 256 by default;
+`--max-held-packets` changes the cap. Over-limit packets pass through.
+`pass` restores pass mode and releases held packets; `quit` also stops the
+router. `SIGINT`/`SIGTERM` release held and delayed packets.
+
+## Traffic Apps
+
+Start the receiver on the server. Bind its report listener to the separate
+management interface so reports bypass the data-path queue:
+
 ```bash
-python analysis/compare.py --client logs/client.jsonl --server logs/server.jsonl --router /tmp/chaos-router.jsonl --out results/
+.venv/bin/python -m apps.server --data-host SERVER_DATA_IP --report-host SERVER_MGMT_IP
 ```
- 
-It writes `summary.csv`, `messages.csv`, `mismatches.csv` (three-way
-disagreements) and UDP-versus-TCP graphs. Use `--label setting=value` on the
-client to get sweep graphs.
- 
-Full sweep in namespaces (one shared clock, so one-way delay is valid):
- 
+
+Send hashed UDP datagrams or newline-delimited TCP messages from the client:
+
 ```bash
-sudo ./scripts/run_experiments.sh                                 # loss 0 5 10 20 30
-sudo SETTING=delay VALUES="0 50 100 200" ./scripts/run_experiments.sh
+.venv/bin/python -m apps.client --protocol udp --target SERVER_DATA_IP:9001 --report CLIENT_OR_SERVER_MGMT_IP:9002
+.venv/bin/python -m apps.client --protocol tcp --target SERVER_DATA_IP:9001 --report CLIENT_OR_SERVER_MGMT_IP:9002
 ```
- 
+
+The test receiver verifies each body hash and reports `GOOD`, `BAD`, or `NO REPORT`
+for every sent sequence over the report socket. The namespace test wires a direct
+client/server management veth to keep that channel out of NFQUEUE.

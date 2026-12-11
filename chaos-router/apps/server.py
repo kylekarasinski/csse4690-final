@@ -1,196 +1,152 @@
-#!/usr/bin/env python3
-"""Test server (vm2). Receives UDP and TCP data, checks each message, reports to the client.
-
-Data arrives on the chaos-controlled path. Reports go out on the report port, which
-should be bound to the management address so the router never touches them.
-
-    python apps/server.py --log logs/server.jsonl --report-host 10.0.9.3
-
-Each data message gets a report pushed to every connected report client:
-    {"type":"report","verdict":"GOOD","seq":17,...}  or  "BAD" with a reason.
-A report client can send {"cmd":"summary","run":"<id>","proto":"udp","sent":N}
-and gets back the end-of-run summary (missing, out-of-order, jitter).
-"""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import socket
 import threading
 import time
-from collections import defaultdict
-from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
-import msg as m
 
+class ChaosTestServer:
+	"""Receives UDP/TCP messages and reports verification on a separate TCP port."""
 
-class Server:
-    def __init__(self, log_path: str | None) -> None:
-        self.lock = threading.Lock()
-        self.log_path = Path(log_path) if log_path else None
-        if self.log_path:
-            self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        # (run, proto) -> list of (seq, sent_at, recv_at) for intact messages, arrival order
-        self.arrivals: dict[tuple[str, str], list[tuple[int, float, float]]] = defaultdict(list)
-        self.bad: dict[tuple[str, str], int] = defaultdict(int)
-        self.report_conns: list[socket.socket] = []
+	def __init__(self, data_host: str = "0.0.0.0", data_port: int = 9001, report_host: str = "0.0.0.0", report_port: int = 9002) -> None:
+		self.data_host = data_host
+		self.data_port = data_port
+		self.report_host = report_host
+		self.report_port = report_port
+		self._lock = threading.Lock()
+		self._results: dict[str, dict[int, dict[str, Any]]] = {}
+		self._stopping = threading.Event()
+		self._sockets: list[socket.socket] = []
+		self._threads: list[threading.Thread] = []
 
-    # ---- logging and reporting ----
-    def log(self, record: dict[str, Any]) -> None:
-        line = json.dumps(record, sort_keys=True)
-        if record.get("event") == "recv":
-            reason = f" ({record['reason']})" if record.get("reason") else ""
-            print(f"{record['verdict']} {record['proto']} seq={record['seq']}{reason}", flush=True)
-        else:
-            print(line, flush=True)
-        if self.log_path:
-            with self.lock, self.log_path.open("a", encoding="utf-8") as f:
-                f.write(line + "\n")
+	def start(self) -> None:
+		udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+		udp.bind((self.data_host, self.data_port))
+		self.data_port = udp.getsockname()[1]
+		tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+		tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+		tcp.bind((self.data_host, self.data_port))
+		tcp.listen()
+		report = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+		report.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+		report.bind((self.report_host, self.report_port))
+		report.listen()
+		for listener in (udp, tcp, report):
+			listener.settimeout(0.2)
+		self._sockets = [udp, tcp, report]
+		self.report_port = report.getsockname()[1]
+		self._threads = [
+			threading.Thread(target=self._udp_loop, args=(udp,), daemon=True),
+			threading.Thread(target=self._accept_loop, args=(tcp, self._tcp_client), daemon=True),
+			threading.Thread(target=self._accept_loop, args=(report, self._report_client), daemon=True),
+		]
+		for thread in self._threads:
+			thread.start()
 
-    def push_report(self, report: dict[str, Any]) -> None:
-        data = (json.dumps(report) + "\n").encode()
-        with self.lock:
-            conns = list(self.report_conns)
-        for conn in conns:
-            try:
-                conn.sendall(data)
-            except OSError:
-                with self.lock:
-                    if conn in self.report_conns:
-                        self.report_conns.remove(conn)
+	def close(self) -> None:
+		self._stopping.set()
+		for listener in self._sockets:
+			listener.close()
+		for thread in self._threads:
+			thread.join(timeout=1)
 
-    def handle_message(self, raw: bytes, proto: str, peer: Any) -> None:
-        recv_at = time.time()
-        msg, reason = m.check(raw)
-        seq = msg.get("seq") if isinstance(msg, dict) and isinstance(msg.get("seq"), int) else m.guess_seq(raw)
-        run = msg.get("run") if isinstance(msg, dict) else None
-        verdict = "GOOD" if reason is None else "BAD"
-        record = {
-            "event": "recv", "proto": proto, "run": run, "seq": seq, "recv_at": recv_at,
-            "sent_at": msg.get("sent_at") if isinstance(msg, dict) else None,
-            "parsed": msg is not None, "hash_ok": reason is None, "verdict": verdict,
-            "reason": reason, "length": len(raw), "peer": str(peer),
-        }
-        if reason is not None:
-            record["raw"] = raw[:200].decode("utf-8", "replace")
-        self.log(record)
-        if run is not None:
-            with self.lock:
-                if reason is None and isinstance(msg.get("sent_at"), (int, float)):
-                    self.arrivals[(run, proto)].append((seq, msg["sent_at"], recv_at))
-                elif reason is not None:
-                    self.bad[(run, proto)] += 1
-        self.push_report({"type": "report", "verdict": verdict, "run": run, "proto": proto, "seq": seq, "reason": reason})
+	def _record(self, message: dict[str, Any]) -> None:
+		run_id = str(message["run_id"])
+		sequence = int(message["seq"])
+		body = str(message["body"])
+		actual_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
+		status = "GOOD" if actual_hash == message.get("hash") else "BAD"
+		result = {"seq": sequence, "status": status, "received_at": time.time(), "sent_at": message.get("sent_at")}
+		with self._lock:
+			self._results.setdefault(run_id, {})[sequence] = result
 
-    # ---- data paths ----
-    def udp_loop(self, host: str, port: int) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, port))
-        while True:
-            raw, peer = sock.recvfrom(65535)
-            self.handle_message(raw, "udp", peer)
+	def _udp_loop(self, listener: socket.socket) -> None:
+		while not self._stopping.is_set():
+			try:
+				payload, _peer = listener.recvfrom(65535)
+			except (TimeoutError, socket.timeout):
+				continue
+			except OSError:
+				return
+			try:
+				self._record(json.loads(payload))
+			except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+				continue
 
-    def tcp_loop(self, host: str, port: int) -> None:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((host, port))
-        srv.listen()
-        while True:
-            conn, peer = srv.accept()
-            threading.Thread(target=self.tcp_conn, args=(conn, peer), daemon=True).start()
+	def _accept_loop(self, listener: socket.socket, handler: Callable[[socket.socket], None]) -> None:
+		while not self._stopping.is_set():
+			try:
+				connection, _peer = listener.accept()
+			except (TimeoutError, socket.timeout):
+				continue
+			except OSError:
+				return
+			threading.Thread(target=handler, args=(connection,), daemon=True).start()
 
-    def tcp_conn(self, conn: socket.socket, peer: Any) -> None:
-        self.log({"event": "tcp_open", "peer": str(peer), "at": time.time()})
-        with conn, conn.makefile("rb") as stream:
-            try:
-                for line in stream:
-                    line = line.rstrip(b"\r\n")
-                    if line:
-                        self.handle_message(line, "tcp", peer)
-                end = "tcp_close"
-            except OSError as exc:  # e.g. connection reset by the router's reset effect
-                end = f"tcp_error: {exc}"
-        self.log({"event": end, "peer": str(peer), "at": time.time()})
+	def _tcp_client(self, connection: socket.socket) -> None:
+		received = 0
+		with connection:
+			with connection.makefile("rb") as stream:
+				for line in stream:
+					try:
+						self._record(json.loads(line))
+						received += 1
+					except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+						continue
+			connection.sendall((json.dumps({"received": received}) + "\n").encode("utf-8"))
 
-    # ---- report channel ----
-    def report_loop(self, host: str, port: int) -> None:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((host, port))
-        srv.listen()
-        while True:
-            conn, _ = srv.accept()
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            with self.lock:
-                self.report_conns.append(conn)
-            threading.Thread(target=self.report_conn, args=(conn,), daemon=True).start()
+	def _report_client(self, connection: socket.socket) -> None:
+		with connection:
+			with connection.makefile("rwb") as stream:
+				try:
+					request = json.loads(stream.readline())
+					if request.get("cmd") != "report":
+						raise ValueError("unknown report command")
+					response = self._build_report(str(request["run_id"]), int(request["count"]))
+				except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+					response = {"error": str(exc)}
+				stream.write((json.dumps(response) + "\n").encode("utf-8"))
+				stream.flush()
 
-    def report_conn(self, conn: socket.socket) -> None:
-        try:
-            for line in conn.makefile("rb"):
-                try:
-                    req = json.loads(line)
-                except ValueError:
-                    continue
-                if req.get("cmd") == "summary":
-                    summary = self.summary(str(req.get("run")), str(req.get("proto")), int(req.get("sent", 0)))
-                    self.log({"event": "summary", **summary})
-                    conn.sendall((json.dumps(summary) + "\n").encode())
-        except OSError:
-            pass
-        finally:
-            with self.lock:
-                if conn in self.report_conns:
-                    self.report_conns.remove(conn)
-            conn.close()
-
-    def summary(self, run: str, proto: str, sent: int) -> dict[str, Any]:
-        with self.lock:
-            got = list(self.arrivals.get((run, proto), []))
-            bad = self.bad.get((run, proto), 0)
-        seqs = [s for s, _, _ in got]
-        unique = set(seqs)
-        missing = sorted(set(range(sent)) - unique)
-        out_of_order, highest = 0, -1
-        for s in seqs:
-            if s < highest:
-                out_of_order += 1
-            highest = max(highest, s)
-        delays = [(r - s) * 1000 for _, s, r in got]
-        ipdv = [abs(delays[i] - delays[i - 1]) for i in range(1, len(delays))]
-        return {
-            "type": "summary", "run": run, "proto": proto, "sent": sent,
-            "received_good": len(unique), "received_bad": bad, "duplicates": len(seqs) - len(unique),
-            "missing": len(missing), "missing_seqs": missing[:50],
-            "loss_pct": round(100 * len(missing) / sent, 2) if sent else 0.0,
-            "out_of_order": out_of_order,
-            "avg_delay_ms": round(sum(delays) / len(delays), 3) if delays else None,
-            "jitter_ms": round(sum(ipdv) / len(ipdv), 3) if ipdv else None,
-        }
+	def _build_report(self, run_id: str, count: int) -> dict[str, Any]:
+		if count < 0:
+			raise ValueError("count must be non-negative")
+		with self._lock:
+			results = dict(self._results.get(run_id, {}))
+			self._results.pop(run_id, None)
+		statuses = [results.get(sequence, {"seq": sequence, "status": "NO REPORT"}) for sequence in range(count)]
+		return {
+			"run_id": run_id,
+			"sent": count,
+			"received": len(results),
+			"good": sum(item["status"] == "GOOD" for item in statuses),
+			"bad": sum(item["status"] == "BAD" for item in statuses),
+			"missing": sum(item["status"] == "NO REPORT" for item in statuses),
+			"messages": statuses,
+		}
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Chaos router test server (vm2)")
-    p.add_argument("--host", default="0.0.0.0", help="data address (chaos path)")
-    p.add_argument("--udp-port", type=int, default=m.DATA_UDP_PORT)
-    p.add_argument("--tcp-port", type=int, default=m.DATA_TCP_PORT)
-    p.add_argument("--report-host", default="0.0.0.0", help="management address for reports")
-    p.add_argument("--report-port", type=int, default=m.REPORT_PORT)
-    p.add_argument("--log", default="logs/server.jsonl")
-    a = p.parse_args()
-
-    server = Server(a.log)
-    for target, args in ((server.udp_loop, (a.host, a.udp_port)), (server.tcp_loop, (a.host, a.tcp_port)), (server.report_loop, (a.report_host, a.report_port))):
-        threading.Thread(target=target, args=args, daemon=True).start()
-    print(f"server: udp {a.host}:{a.udp_port}  tcp {a.host}:{a.tcp_port}  reports {a.report_host}:{a.report_port}", flush=True)
-    try:
-        while True:
-            time.sleep(3600)
-    except KeyboardInterrupt:
-        pass
+	parser = argparse.ArgumentParser(description="Receive and verify chaos-router UDP/TCP test messages")
+	parser.add_argument("--data-host", default="0.0.0.0")
+	parser.add_argument("--data-port", type=int, default=9001)
+	parser.add_argument("--report-host", default="0.0.0.0", help="Bind to the separate management network interface")
+	parser.add_argument("--report-port", type=int, default=9002)
+	args = parser.parse_args()
+	server = ChaosTestServer(args.data_host, args.data_port, args.report_host, args.report_port)
+	server.start()
+	print(f"Data UDP/TCP {args.data_host}:{server.data_port}; report TCP {args.report_host}:{server.report_port}", flush=True)
+	try:
+		while True:
+			time.sleep(1)
+	finally:
+		server.close()
 
 
 if __name__ == "__main__":
-    main()
+	main()

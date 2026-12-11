@@ -7,10 +7,13 @@ import sys
 import tempfile
 import threading
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from apps.client import run_client
+from apps.server import ChaosTestServer
 from router.chaos import PacketScheduler, make_callback, run
 from router.control import ControlServer
 from router.log import RouterLog
@@ -26,6 +29,11 @@ class FakePacket:
 		self.retained = False
 		# 2048 is 0x0800, the EtherType for IPv4.
 		self.hw_protocol = 2048
+		try:
+			from scapy.layers.inet import IP, UDP
+			self.payload = bytes(IP(src="10.0.1.2", dst="10.0.2.2") / UDP(sport=41000, dport=5000) / b"test")
+		except ImportError:
+			self.payload = b"test"
 
 	def accept(self) -> None:
 		self.accepted = True
@@ -39,6 +47,12 @@ class FakePacket:
 	def get_payload_len(self) -> int:
 		# Fixed length so tests can assert on the logged "length" field.
 		return 4
+
+	def get_payload(self) -> bytes:
+		return self.payload
+
+	def set_payload(self, payload: bytes) -> None:
+		self.payload = payload
 
 
 class FakeScheduler:
@@ -81,6 +95,117 @@ class FakeQueue:
 
 
 class ChaosRouterTests(unittest.TestCase):
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for packet rewrite tests")
+	def test_tcp_resize_tracks_sequences_retransmissions_and_acks(self) -> None:
+		from scapy.layers.inet import IP, TCP
+		from router.packet import TCPResizeTracker
+
+		class RawPacket:
+			def __init__(self, value) -> None:
+				self.data = bytes(value)
+
+			def get_payload(self) -> bytes:
+				return self.data
+
+			def set_payload(self, value: bytes) -> None:
+				self.data = bytes(value)
+
+		def make_packet(source, source_port, destination, destination_port, sequence, acknowledgement, flags, payload=b""):
+			return RawPacket(IP(src=source, dst=destination) / TCP(sport=source_port, dport=destination_port, seq=sequence, ack=acknowledgement, flags=flags) / payload)
+
+		for replacement, expected_delta in ((b"abcdefghij", 4), (b"abc", -3)):
+			with self.subTest(replacement=replacement):
+				tracker = TCPResizeTracker()
+				tracker.rewrite_packet(make_packet("10.0.1.2", 41000, "10.0.2.2", 5000, 100, 0, "S"))
+				tracker.rewrite_packet(make_packet("10.0.2.2", 5000, "10.0.1.2", 41000, 700, 101, "SA"))
+				tracker.rewrite_packet(make_packet("10.0.1.2", 41000, "10.0.2.2", 5000, 101, 701, "A"))
+				edited = make_packet("10.0.1.2", 41000, "10.0.2.2", 5000, 101, 701, "PA", b"abcdef")
+				self.assertEqual(tracker.edit_packet(edited, replacement, True), expected_delta)
+				edited_sequence = int(IP(edited.data)[TCP].seq)
+				tracker.rewrite_packet(edited)
+				self.assertEqual(int(IP(edited.data)[TCP].seq), edited_sequence)
+				later = make_packet("10.0.1.2", 41000, "10.0.2.2", 5000, 107, 701, "PA", b"next")
+				tracker.rewrite_packet(later)
+				self.assertEqual(int(IP(later.data)[TCP].seq), 107 + expected_delta)
+				retransmit = make_packet("10.0.1.2", 41000, "10.0.2.2", 5000, 101, 701, "PA", b"abcdef")
+				tracker.rewrite_packet(retransmit)
+				self.assertEqual(bytes(IP(retransmit.data)[TCP].payload), replacement)
+				ack = make_packet("10.0.2.2", 5000, "10.0.1.2", 41000, 701, 101 + len(replacement), "A")
+				tracker.rewrite_packet(ack)
+				self.assertEqual(int(IP(ack.data)[TCP].ack), 107)
+
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for packet rewrite tests")
+	def test_tcp_resize_rejects_negotiated_sack_and_timestamps(self) -> None:
+		from scapy.layers.inet import IP, TCP
+		from router.packet import TCPResizeTracker
+
+		class RawPacket:
+			def __init__(self, value) -> None:
+				self.data = bytes(value)
+
+			def get_payload(self) -> bytes:
+				return self.data
+
+			def set_payload(self, value: bytes) -> None:
+				self.data = bytes(value)
+
+		def make_packet(source, source_port, destination, destination_port, sequence, acknowledgement, flags, options=(), payload=b""):
+			return RawPacket(IP(src=source, dst=destination) / TCP(sport=source_port, dport=destination_port, seq=sequence, ack=acknowledgement, flags=flags, options=list(options)) / payload)
+
+		for option, expected in (("SAckOK", "SACK"), ("Timestamp", "timestamps")):
+			with self.subTest(option=option):
+				tracker = TCPResizeTracker()
+				tracker.rewrite_packet(make_packet("10.0.1.2", 41000, "10.0.2.2", 5000, 100, 0, "S", ((option, b""),)))
+				tracker.rewrite_packet(make_packet("10.0.2.2", 5000, "10.0.1.2", 41000, 700, 101, "SA", ((option, b""),)))
+				data = make_packet("10.0.1.2", 41000, "10.0.2.2", 5000, 101, 701, "PA", payload=b"data")
+				with self.assertRaisesRegex(ValueError, expected):
+					tracker.edit_packet(data, b"longer data", True)
+
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for packet rewrite tests")
+	def test_tcp_same_length_edit_allows_reverse_direction(self) -> None:
+		from scapy.layers.inet import IP, TCP
+		from router.packet import TCPResizeTracker
+
+		class RawPacket:
+			def __init__(self, value) -> None:
+				self.data = bytes(value)
+
+			def get_payload(self) -> bytes:
+				return self.data
+
+			def set_payload(self, value: bytes) -> None:
+				self.data = bytes(value)
+
+		packet = RawPacket(IP(src="10.0.2.2", dst="10.0.1.2") / TCP(sport=5000, dport=41000, seq=701, ack=101, flags="PA") / b"reply")
+		self.assertEqual(TCPResizeTracker().edit_packet(packet, b"REPLY", False), 0)
+		self.assertEqual(bytes(IP(packet.data)[TCP].payload), b"REPLY")
+
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for packet rewrite tests")
+	def test_udp_edit_rebuilds_length_and_can_break_checksum(self) -> None:
+		from scapy.layers.inet import IP, UDP
+		from router.packet import edit_udp_payload
+
+		class RawPacket:
+			def __init__(self, value) -> None:
+				self.data = bytes(value)
+
+			def get_payload(self) -> bytes:
+				return self.data
+
+			def set_payload(self, value: bytes) -> None:
+				self.data = bytes(value)
+
+		original = RawPacket(IP(src="10.0.1.2", dst="10.0.2.2") / UDP(sport=41000, dport=5000) / b"old")
+		fixed = RawPacket(original.data)
+		broken = RawPacket(original.data)
+		edit_udp_payload(fixed, b"replacement", "fix")
+		edit_udp_payload(broken, b"replacement", "break")
+		fixed_packet = IP(fixed.data)
+		broken_packet = IP(broken.data)
+		self.assertEqual(bytes(fixed_packet[UDP].payload), b"replacement")
+		self.assertEqual(fixed_packet[UDP].len, len(b"replacement") + 8)
+		self.assertNotEqual(fixed_packet[UDP].chksum, broken_packet[UDP].chksum)
+
 	def test_pass_callback_accepts_and_counts_packet(self) -> None:
 		# Default settings (no loss, no delay): the packet is accepted immediately.
 		state = RouterState()
@@ -107,6 +232,53 @@ class ChaosRouterTests(unittest.TestCase):
 
 		self.assertTrue(packet.dropped)
 		self.assertEqual(state.stats()["dropped"], 1)
+
+	def test_drop_count_only_consumed_by_matching_packets(self) -> None:
+		state = RouterState()
+		state.set_filter(protocol="udp", port=5000)
+		state.set_drop(count=1)
+		packets = [FakePacket(), FakePacket()]
+		with tempfile.TemporaryDirectory() as directory:
+			callback = make_callback(state, FakeScheduler(), RouterLog(str(Path(directory) / "router.jsonl")))
+			with patch("router.chaos.packet_details", side_effect=[
+				{"protocol": "tcp", "src_port": 4000, "dst_port": 5000},
+				{"protocol": "udp", "src_port": 4000, "dst_port": 5000},
+			]):
+				callback(packets[0])
+				callback(packets[1])
+
+		self.assertTrue(packets[0].accepted)
+		self.assertTrue(packets[1].dropped)
+		self.assertEqual(state.stats()["dropped"], 1)
+
+	def test_held_packet_limit_passes_overflow(self) -> None:
+		state = RouterState(max_held_packets=1)
+		state.set_intercept(True)
+		packets = [FakePacket(), FakePacket()]
+		with tempfile.TemporaryDirectory() as directory:
+			callback = make_callback(state, FakeScheduler(), RouterLog(str(Path(directory) / "router.jsonl")))
+			callback(packets[0])
+			callback(packets[1])
+
+		self.assertTrue(packets[0].retained)
+		self.assertFalse(packets[0].accepted)
+		self.assertFalse(packets[1].retained)
+		self.assertTrue(packets[1].accepted)
+		self.assertEqual(len(state.held_packets()), 1)
+		self.assertEqual(state.stats()["passed"], 1)
+
+	def test_udp_and_tcp_apps_report_hashed_messages(self) -> None:
+		server = ChaosTestServer(data_host="127.0.0.1", data_port=0, report_host="127.0.0.1", report_port=0)
+		server.start()
+		try:
+			target = ("127.0.0.1", server.data_port)
+			report = ("127.0.0.1", server.report_port)
+			for protocol in ("udp", "tcp"):
+				with self.subTest(protocol=protocol):
+					result = run_client(protocol, target, report, count=3, rate=0, settle=0.1)
+					self.assertEqual((result["good"], result["bad"], result["missing"]), (3, 0, 0))
+		finally:
+			server.close()
 
 	def test_jitter_is_included_in_delay_decision(self) -> None:
 		state = RouterState()
@@ -200,6 +372,61 @@ class ChaosRouterTests(unittest.TestCase):
 		# State stores loss as a fraction: 20% -> 0.2.
 		self.assertEqual(state.settings()["loss"], 0.2)
 
+	def test_intercept_list_show_release_drop_and_quit(self) -> None:
+		state = RouterState()
+		state.set_intercept(True)
+		stop_event = threading.Event()
+		with tempfile.TemporaryDirectory() as directory:
+			server = ControlServer(("127.0.0.1", 0), state, RouterLog(str(Path(directory) / "router.jsonl")), stop_event)
+			thread = threading.Thread(target=server.serve_forever)
+			thread.start()
+			packets = [FakePacket(), FakePacket(), FakePacket()]
+			callback = make_callback(state, FakeScheduler(), RouterLog(None))
+			try:
+				for packet in packets:
+					callback(packet)
+				self.assertEqual(len(state.held_packets()), 3)
+				with socket.create_connection(server.server_address) as connection:
+					stream = connection.makefile("rwb")
+					for request in (
+						{"cmd": "list"},
+						{"cmd": "show", "id": 1},
+						{"cmd": "release", "id": 1},
+						{"cmd": "drop", "id": 2},
+						{"cmd": "release", "id": "all"},
+						{"cmd": "stats"},
+						{"cmd": "quit"},
+					):
+						stream.write((json.dumps(request) + "\n").encode())
+						stream.flush()
+						reply = json.loads(stream.readline())
+						if request["cmd"] == "list":
+							self.assertEqual(len(reply["packets"]), 3)
+						if request["cmd"] == "show":
+							self.assertEqual(reply["packet"]["seen"], 1)
+						if request["cmd"] == "release" and request.get("id") != "all":
+							self.assertEqual(reply["action"], "passed")
+						if request["cmd"] == "drop":
+							self.assertEqual(reply["action"], "dropped")
+						if request["cmd"] == "release" and request.get("id") == "all":
+							self.assertEqual(reply["released"], 1)
+						if request["cmd"] == "stats":
+							self.assertEqual(reply["stats"]["passed"], 2)
+						if request["cmd"] == "quit":
+							self.assertTrue(reply["stopping"])
+			finally:
+				server.shutdown()
+				server.server_close()
+				thread.join()
+
+		self.assertTrue(packets[0].accepted)
+		self.assertTrue(packets[1].dropped)
+		self.assertTrue(packets[2].accepted)
+		self.assertTrue(stop_event.is_set())
+		self.assertEqual(state.held_packets(), [])
+		self.assertEqual(state.stats()["passed"], 2)
+		self.assertEqual(state.stats()["dropped"], 1)
+
 	def test_packet_log_contains_action_and_length(self) -> None:
 		with tempfile.TemporaryDirectory() as directory:
 			path = Path(directory) / "router.jsonl"
@@ -212,6 +439,7 @@ class ChaosRouterTests(unittest.TestCase):
 		# Length comes from FakePacket.get_payload_len().
 		self.assertEqual(record["length"], 4)
 		self.assertEqual(record["hw_protocol"], 2048)
+		self.assertTrue(record["time"].endswith("+00:00"))
 
 
 if __name__ == "__main__":

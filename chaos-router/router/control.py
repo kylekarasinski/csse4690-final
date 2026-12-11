@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import socketserver
 import time
+import threading
 from typing import Any
 
 from .effects import DEFAULTS
+from .log import RouterLog
+from .packet import TCPResizeTracker, edit_udp_payload, packet_details
 from .state import RouterState
 
 # Maps the short command name to the RouterState setting it controls.
@@ -35,7 +38,7 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 				reply = self._dispatch(request)
 			# Bad input (malformed JSON, bad encoding, invalid values raised by
 			# _dispatch or state) becomes an error reply; the connection stays open.
-			except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as exc: 
+			except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError, RuntimeError) as exc:
 				reply = {"ok": False, "error": str(exc)}
 			self._reply(reply)
 
@@ -50,6 +53,89 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 
 		command = request.get("cmd")
 		state = self.server.router_state
+		if command == "intercept":
+			state.set_intercept(True)
+			return {"ok": True, "mode": state.mode()}
+		if command == "filter":
+			protocol = request.get("proto")
+			port = request.get("port")
+			if port is not None:
+				if isinstance(port, bool) or isinstance(port, float) and not port.is_integer():
+					raise ValueError("port must be an integer")
+				try:
+					port = int(port)
+				except (TypeError, ValueError) as exc:
+					raise ValueError("port must be an integer") from exc
+			return {"ok": True, "filter": state.set_filter(protocol, port)}
+		if command == "list":
+			return {"ok": True, "packets": [self._describe(packet_id, held) for packet_id, held in state.held_packets()]}
+		if command == "show":
+			packet_id = self._packet_id(request.get("id"))
+			return {"ok": True, "packet": self._describe(packet_id, state.held_packet(packet_id), include_payload=True)}
+		if command == "edit":
+			packet_id = self._packet_id(request.get("id"))
+			if "payload_hex" in request:
+				try:
+					payload = bytes.fromhex(request["payload_hex"])
+				except (TypeError, ValueError) as exc:
+					raise ValueError("payload_hex must contain valid hexadecimal") from exc
+			elif isinstance(request.get("payload"), str):
+				payload = request["payload"].encode("utf-8")
+			else:
+				raise ValueError("payload or payload_hex is required")
+			held = state.held_packet(packet_id)
+			details = packet_details(held.packet)
+			if details.get("protocol") == "udp":
+				edit_udp_payload(held.packet, payload, self.server.checksum_mode)
+			elif details.get("protocol") == "tcp" and self.server.tcp_tracker is not None:
+				self.server.tcp_tracker.edit_packet(held.packet, payload, self.server.resize_enabled, self.server.checksum_mode)
+			else:
+				raise ValueError("only UDP and tracked TCP packets can be edited")
+			state.record("corrupted")
+			self.server.router_log.write(held.packet, "edited", seen=held.seen)
+			return {"ok": True, "packet": self._describe(packet_id, held, include_payload=True)}
+		if command == "release":
+			if request.get("id") == "all" or request.get("value") == "all":
+				return self._release_all()
+			return self._finish_held(self._packet_id(request.get("id")), "passed")
+		if command == "drop":
+			if "id" in request:
+				return self._finish_held(self._packet_id(request.get("id")), "dropped")
+			if "seconds" in request:
+				if isinstance(request["seconds"], bool):
+					raise ValueError("seconds must be a positive number")
+				try:
+					seconds = float(request["seconds"])
+				except (TypeError, ValueError) as exc:
+					raise ValueError("seconds must be a positive number") from exc
+				state.set_drop(seconds=seconds)
+			else:
+				value = request.get("value")
+				if isinstance(value, str) and value.endswith("s"):
+					try:
+						seconds = float(value[:-1])
+					except ValueError as exc:
+						raise ValueError("drop duration must be written as <seconds>s") from exc
+					state.set_drop(seconds=seconds)
+				else:
+					if isinstance(value, bool):
+						raise ValueError("drop count must be a positive integer")
+					try:
+						count = int(value)
+					except (TypeError, ValueError) as exc:
+						raise ValueError("drop count must be a positive integer") from exc
+					if str(value) != str(count):
+						raise ValueError("drop count must be a positive integer")
+					state.set_drop(count=count)
+			return {"ok": True, "mode": state.mode()}
+		if command == "quit":
+			state.update_settings(DEFAULTS)
+			state.set_intercept(False)
+			state.clear_drop()
+			self._release_all()
+			if self.server.stop_event is not None:
+				self.server.stop_event.set()
+			return {"ok": True, "mode": "pass", "stopping": True}
 		# {"cmd": "set", <setting>: <value>, ...}: update several settings at once.
 		if command == "set":
 			# Everything except "cmd" is treated as a setting; state validates the keys/values.
@@ -81,7 +167,10 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 		# {"cmd": "pass"}: reset all effects to defaults (packets pass untouched).
 		if command == "pass":
 			settings = state.update_settings(DEFAULTS)
-			return {"ok": True, "mode": "pass", "settings": settings}
+			state.set_intercept(False)
+			state.clear_drop()
+			released = self._release_all()["released"]
+			return {"ok": True, "mode": "pass", "settings": settings, "released": released}
 		# {"cmd": "stats"}: packet counters plus current settings.
 		if command == "stats":
 			return {"ok": True, "stats": state.stats(), "settings": state.settings()}
@@ -89,6 +178,65 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 		if command == "ping":
 			return {"ok": True, "mode": state.mode(), "pong": time.time()}
 		return {"ok": False, "error": "unknown command"}
+
+	@staticmethod
+	def _packet_id(value: Any) -> int:
+		if isinstance(value, bool):
+			raise ValueError("packet id must be an integer")
+		if isinstance(value, float) and not value.is_integer():
+			raise ValueError("packet id must be an integer")
+		try:
+			packet_id = int(value)
+		except (TypeError, ValueError) as exc:
+			raise ValueError("packet id is required") from exc
+		if packet_id < 1:
+			raise ValueError("packet id must be positive")
+		return packet_id
+
+	def _describe(self, packet_id: int, held: Any, include_payload: bool = False) -> dict[str, Any]:
+		details = packet_details(held.packet)
+		if not include_payload:
+			details.pop("payload_hex", None)
+			details.pop("payload_text", None)
+		return {"id": packet_id, "seen": held.seen, "age_ms": round((time.monotonic() - held.held_at) * 1000, 3), **details}
+
+	def _finish_held(self, packet_id: int, action: str) -> dict[str, Any]:
+		held = self.server.router_state.take_held(packet_id)
+		if action == "passed":
+			try:
+				if self.server.tcp_tracker is not None:
+					self.server.tcp_tracker.rewrite_packet(held.packet)
+			except (ValueError, RuntimeError) as exc:
+				held.packet.drop()
+				self.server.router_state.record("dropped")
+				self.server.router_log.write(held.packet, "dropped", seen=held.seen)
+				return {"ok": False, "id": packet_id, "action": "dropped", "error": str(exc)}
+			held.packet.accept()
+		else:
+			held.packet.drop()
+		self.server.router_state.record(action)
+		self.server.router_log.write(held.packet, action, seen=held.seen)
+		return {"ok": True, "id": packet_id, "action": action}
+
+	def _release_all(self) -> dict[str, Any]:
+		held_packets = self.server.router_state.take_all_held()
+		released = 0
+		dropped = 0
+		for _packet_id, held in held_packets:
+			try:
+				if self.server.tcp_tracker is not None:
+					self.server.tcp_tracker.rewrite_packet(held.packet)
+			except (ValueError, RuntimeError):
+				held.packet.drop()
+				self.server.router_state.record("dropped")
+				self.server.router_log.write(held.packet, "dropped", seen=held.seen)
+				dropped += 1
+				continue
+			held.packet.accept()
+			self.server.router_state.record("passed")
+			self.server.router_log.write(held.packet, "passed", seen=held.seen)
+			released += 1
+		return {"ok": True, "released": released, "dropped": dropped}
 
 	def _reply(self, response: dict[str, Any]) -> None:
 		"""Send one JSON object as a single newline-terminated line."""
@@ -106,8 +254,13 @@ class ControlServer(socketserver.ThreadingTCPServer):
 	# Shared with every handler via self.server.router_state.
 	router_state: RouterState
 
-	def __init__(self, address: tuple[str, int], state: RouterState) -> None:
+	def __init__(self, address: tuple[str, int], state: RouterState, router_log: RouterLog | None = None, stop_event: threading.Event | None = None, checksum_mode: str = "fix", tcp_tracker: TCPResizeTracker | None = None, resize_enabled: bool = False) -> None:
 		# Set before super().__init__ so it exists as soon as the socket is bound
 		# and a client could connect.
 		self.router_state = state
+		self.router_log = router_log or RouterLog(None)
+		self.stop_event = stop_event
+		self.checksum_mode = checksum_mode
+		self.tcp_tracker = tcp_tracker
+		self.resize_enabled = resize_enabled
 		super().__init__(address, ControlRequestHandler)
