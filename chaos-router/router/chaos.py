@@ -86,9 +86,9 @@ class PacketScheduler:
 				heapq.heappop(self._pending)
 
 			# Lock released before doing I/O so schedule() isn't blocked.
+			self._log.write(packet, "passed", delay_seconds * 1000, seen)
 			packet.accept()
 			self._state.record("passed")
-			self._log.write(packet, "passed", delay_seconds * 1000, seen)
 
 
 def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog):
@@ -99,18 +99,19 @@ def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: Ro
 		# decide() returns None => drop, a positive float => delay (seconds), 0 => pass.
 		delay_seconds = state.decide()
 		if delay_seconds is None:
+			# Log before the verdict: the payload (and its run/seq) may be gone after it.
+			router_log.write(packet, "dropped", seen=seen)
 			packet.drop()
 			state.record("dropped")
-			router_log.write(packet, "dropped", seen=seen)
 		elif delay_seconds > 0:
 			# Verdict is deferred: the scheduler accepts the packet later.
 			state.record("delayed")
 			router_log.write(packet, "delayed", delay_seconds * 1000, seen)
 			scheduler.schedule(packet, delay_seconds, seen)
 		else:
+			router_log.write(packet, "passed", seen=seen)
 			packet.accept()
 			state.record("passed")
-			router_log.write(packet, "passed", seen=seen)
 
 	return handle
 
