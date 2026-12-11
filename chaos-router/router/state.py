@@ -2,14 +2,23 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from collections import Counter
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from .effects import DEFAULTS, decide
 
-# The only valid counter names. "corrupted" isn't recorded anywhere yet
-# (likely reserved for the packet-editing milestone) but still appears in stats().
+# The only valid counter names.
 _COUNTERS = ("seen", "passed", "dropped", "delayed", "corrupted")
+DEFAULT_MAX_HELD_PACKETS = 256
+
+
+@dataclass
+class HeldPacket:
+    packet: object
+    seen: int
+    held_at: float
 
 
 class RouterState:
@@ -19,10 +28,19 @@ class RouterState:
     server's handler threads, so every access goes through one lock.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_held_packets: int = DEFAULT_MAX_HELD_PACKETS) -> None:
+        if isinstance(max_held_packets, bool) or not isinstance(max_held_packets, int) or max_held_packets < 1:
+            raise ValueError("max_held_packets must be a positive integer")
         self._lock = threading.Lock()
         # Copy so mutating live settings never alters the module-level DEFAULTS.
         self._settings = dict(DEFAULTS)
+        self._intercept = False
+        self._filter: dict[str, object] = {}
+        self._held: dict[int, HeldPacket] = {}
+        self._next_packet_id = 1
+        self._max_held_packets = max_held_packets
+        self._drop_remaining = 0
+        self._drop_until = 0.0
         # Counter returns 0 for missing keys, so counters need no initialization.
         self._counts: Counter[str] = Counter()
 
@@ -90,7 +108,103 @@ class RouterState:
 
     def mode(self) -> str:
         """Describe active effects as a label, e.g. "loss+delay", or "pass" if none are active."""
+        with self._lock:
+            if self._intercept:
+                return "intercept"
+            if self._drop_remaining > 0 or self._drop_until > time.monotonic():
+                return "drop"
         settings = self.settings()
         # Any setting above zero is active; strip "_ms" so keys read "delay"/"jitter".
         active = [key.removesuffix("_ms") for key, value in settings.items() if value > 0]
         return "+".join(active) if active else "pass"
+
+    def set_intercept(self, enabled: bool) -> None:
+        with self._lock:
+            self._intercept = enabled
+
+    def intercept_enabled(self) -> bool:
+        with self._lock:
+            return self._intercept
+
+    def set_filter(self, protocol: str | None = None, port: int | None = None) -> dict[str, object]:
+        if protocol is not None and protocol not in {"udp", "tcp"}:
+            raise ValueError("protocol must be udp or tcp")
+        if port is not None and (isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535):
+            raise ValueError("port must be between 1 and 65535")
+        with self._lock:
+            self._filter = {key: value for key, value in (("proto", protocol), ("port", port)) if value is not None}
+            return dict(self._filter)
+
+    def packet_matches_filter(self, protocol: str | None, source_port: int | None, dest_port: int | None) -> bool:
+        with self._lock:
+            expected_protocol = self._filter.get("proto")
+            expected_port = self._filter.get("port")
+        if expected_protocol is not None and protocol != expected_protocol:
+            return False
+        if expected_port is not None and expected_port not in (source_port, dest_port):
+            return False
+        return True
+
+    def filter_settings(self) -> dict[str, object]:
+        with self._lock:
+            return dict(self._filter)
+
+    def set_drop(self, count: int | None = None, seconds: float | None = None) -> None:
+        if (count is None) == (seconds is None):
+            raise ValueError("specify either a packet count or a duration")
+        if count is not None and (isinstance(count, bool) or not isinstance(count, int) or count < 1):
+            raise ValueError("drop count must be a positive integer")
+        if seconds is not None and (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0):
+            raise ValueError("drop duration must be finite and positive")
+        with self._lock:
+            self._drop_remaining = count or 0
+            self._drop_until = time.monotonic() + seconds if seconds is not None else 0.0
+
+    def clear_drop(self) -> None:
+        with self._lock:
+            self._drop_remaining = 0
+            self._drop_until = 0.0
+
+    def consume_drop(self) -> bool:
+        with self._lock:
+            if self._drop_remaining > 0:
+                self._drop_remaining -= 1
+                return True
+            if self._drop_until > 0 and time.monotonic() < self._drop_until:
+                return True
+            self._drop_until = 0.0
+            return False
+
+    def hold(self, packet: object, seen: int) -> int | None:
+        with self._lock:
+            if len(self._held) >= self._max_held_packets:
+                return None
+            packet.retain()
+            packet_id = self._next_packet_id
+            self._next_packet_id += 1
+            self._held[packet_id] = HeldPacket(packet, seen, time.monotonic())
+            return packet_id
+
+    def held_packets(self) -> list[tuple[int, HeldPacket]]:
+        with self._lock:
+            return list(self._held.items())
+
+    def held_packet(self, packet_id: int) -> HeldPacket:
+        with self._lock:
+            try:
+                return self._held[packet_id]
+            except KeyError as exc:
+                raise ValueError(f"unknown held packet id: {packet_id}") from exc
+
+    def take_held(self, packet_id: int) -> HeldPacket:
+        with self._lock:
+            try:
+                return self._held.pop(packet_id)
+            except KeyError as exc:
+                raise ValueError(f"unknown held packet id: {packet_id}") from exc
+
+    def take_all_held(self) -> list[tuple[int, HeldPacket]]:
+        with self._lock:
+            packets = list(self._held.items())
+            self._held.clear()
+            return packets

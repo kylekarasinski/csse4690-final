@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test for the chaos router using three network namespaces:
 #   client (10.0.1.2) <-> router (10.0.1.1 / 10.0.2.1) <-> server (10.0.2.2)
-# It pings through the router, switches the live router to 100% loss over the
-# control socket, confirms the next ping is dropped, then checks the router's log.
+# It verifies UDP/TCP app messages through the router with separate management
+# reports, then applies live loss and confirms a ping is dropped.
 # Usage: sudo ./scripts/test_namespaces.sh
 # Exit on any error (-e), unset variable (-u), or failure in a pipeline (pipefail).
 set -euo pipefail
@@ -22,10 +22,14 @@ CLIENT_VETH="c${PID}"
 ROUTER_LEFT_VETH="rl${PID}"
 ROUTER_RIGHT_VETH="rr${PID}"
 SERVER_VETH="s${PID}"
+CLIENT_MGMT_VETH="cm${PID}"
+SERVER_MGMT_VETH="sm${PID}"
 # Temp files and the router PID; empty until created so cleanup() knows what exists.
 QUEUE_LOG=""
 ROUTER_OUTPUT=""
+APP_OUTPUT=""
 ROUTER_PID=""
+APP_PID=""
 # "Created" flags let cleanup() undo only the setup steps that actually ran,
 # even if the script fails partway through.
 CLIENT_NS_CREATED=0
@@ -33,10 +37,15 @@ ROUTER_NS_CREATED=0
 SERVER_NS_CREATED=0
 CLIENT_VETH_CREATED=0
 SERVER_VETH_CREATED=0
+MGMT_VETH_CREATED=0
 
 # Runs on every exit (success, failure, or signal); every step is best-effort
 # (|| true) so one failed step doesn't stop the rest of the teardown.
 cleanup() {
+	if [[ -n "${APP_PID}" ]] && kill -0 "${APP_PID}" 2>/dev/null; then
+		kill -TERM "${APP_PID}" 2>/dev/null || true
+		wait "${APP_PID}" 2>/dev/null || true
+	fi
 	# Stop the router if it's still running: ask politely (SIGTERM), wait up to
 	# ~2s (20 x 0.1s) for it to exit, then force-kill, then reap it.
 	if [[ -n "${ROUTER_PID}" ]] && kill -0 "${ROUTER_PID}" 2>/dev/null; then
@@ -69,12 +78,18 @@ cleanup() {
 	if (( SERVER_VETH_CREATED )); then
 		ip link del "${ROUTER_RIGHT_VETH}" 2>/dev/null || true
 	fi
+	if (( MGMT_VETH_CREATED )); then
+		ip link del "${CLIENT_MGMT_VETH}" 2>/dev/null || true
+	fi
 	# Remove temp files.
 	if [[ -n "${QUEUE_LOG}" ]]; then
 		rm -f -- "${QUEUE_LOG}"
 	fi
 	if [[ -n "${ROUTER_OUTPUT}" ]]; then
 		rm -f -- "${ROUTER_OUTPUT}"
+	fi
+	if [[ -n "${APP_OUTPUT}" ]]; then
+		rm -f -- "${APP_OUTPUT}"
 	fi
 }
 
@@ -109,10 +124,15 @@ fi
 	echo "NetfilterQueue cannot be imported by ${PYTHON}." >&2
 	exit 1
 }
+"${PYTHON}" -c 'import scapy' || {
+	echo "Scapy cannot be imported by ${PYTHON}. Install requirements.txt first." >&2
+	exit 1
+}
 
 # Temp files for the router's JSONL log and its stdout/stderr (removed in cleanup).
 QUEUE_LOG="$(mktemp /tmp/chaos-router-test-log.XXXXXX)"
 ROUTER_OUTPUT="$(mktemp /tmp/chaos-router-test-output.XXXXXX)"
+APP_OUTPUT="$(mktemp /tmp/chaos-router-app-output.XXXXXX)"
 
 # Create the three namespaces, setting each flag right after so cleanup() tracks it.
 ip netns add "${CLIENT_NS}"
@@ -132,6 +152,10 @@ ip link add "${ROUTER_RIGHT_VETH}" type veth peer name "${SERVER_VETH}"
 SERVER_VETH_CREATED=1
 ip link set "${ROUTER_RIGHT_VETH}" netns "${ROUTER_NS}"
 ip link set "${SERVER_VETH}" netns "${SERVER_NS}"
+ip link add "${CLIENT_MGMT_VETH}" type veth peer name "${SERVER_MGMT_VETH}"
+MGMT_VETH_CREATED=1
+ip link set "${CLIENT_MGMT_VETH}" netns "${CLIENT_NS}"
+ip link set "${SERVER_MGMT_VETH}" netns "${SERVER_NS}"
 
 # One /24 subnet per link; the router sits at .1 on each. These addresses must
 # match the NFQUEUE rule below.
@@ -139,11 +163,13 @@ ip -n "${CLIENT_NS}" address add 10.0.1.2/24 dev "${CLIENT_VETH}"
 ip -n "${ROUTER_NS}" address add 10.0.1.1/24 dev "${ROUTER_LEFT_VETH}"
 ip -n "${ROUTER_NS}" address add 10.0.2.1/24 dev "${ROUTER_RIGHT_VETH}"
 ip -n "${SERVER_NS}" address add 10.0.2.2/24 dev "${SERVER_VETH}"
+ip -n "${CLIENT_NS}" address add 10.0.9.2/24 dev "${CLIENT_MGMT_VETH}"
+ip -n "${SERVER_NS}" address add 10.0.9.3/24 dev "${SERVER_MGMT_VETH}"
 
-# Intended to bring up loopback and the veth in each namespace. Each
-# "namespace interface" pair is read from a string. (See the note after this script.)
-for item in "${CLIENT_NS} lo ${CLIENT_NS} ${CLIENT_VETH} ${ROUTER_NS} lo ${ROUTER_NS} ${ROUTER_LEFT_VETH} ${ROUTER_NS} ${ROUTER_RIGHT_VETH} ${SERVER_NS} lo ${SERVER_NS} ${SERVER_VETH}"; do
-	read -r namespace interface <<<"${item}"
+# Bring up loopback and every veth in each namespace.
+for item in "${CLIENT_NS}:lo" "${CLIENT_NS}:${CLIENT_VETH}" "${CLIENT_NS}:${CLIENT_MGMT_VETH}" "${ROUTER_NS}:lo" "${ROUTER_NS}:${ROUTER_LEFT_VETH}" "${ROUTER_NS}:${ROUTER_RIGHT_VETH}" "${SERVER_NS}:lo" "${SERVER_NS}:${SERVER_VETH}" "${SERVER_NS}:${SERVER_MGMT_VETH}"; do
+	namespace="${item%%:*}"
+	interface="${item#*:}"
 	ip -n "${namespace}" link set "${interface}" up
 done
 
@@ -154,11 +180,15 @@ ip -n "${SERVER_NS}" route add default via 10.0.2.1
 # NFQUEUE 0. --queue-bypass accepts packets if nothing is bound to the queue.
 ip netns exec "${ROUTER_NS}" sysctl -q -w net.ipv4.ip_forward=1
 ip netns exec "${ROUTER_NS}" iptables -I FORWARD -s 10.0.1.2 -d 10.0.2.2 -j NFQUEUE --queue-num 0 --queue-bypass
+ip netns exec "${ROUTER_NS}" iptables -I FORWARD -s 10.0.2.2 -d 10.0.1.2 -j NFQUEUE --queue-num 0 --queue-bypass
+for namespace in "${CLIENT_NS}" "${SERVER_NS}"; do
+	ip netns exec "${namespace}" sysctl -q -w net.ipv4.tcp_sack=0 net.ipv4.tcp_timestamps=0
+done
 
 # Start the Python router inside the router namespace, in the background, with a
 # small queue and its output captured. `ip netns exec` replaces itself with the
 # command, so $! is the Python process and signals reach it directly.
-ip netns exec "${ROUTER_NS}" "${PYTHON}" "${ROUTER_DIR}/chaos.py" --queue-num 0 --queue-maxlen 128 --log "${QUEUE_LOG}" >"${ROUTER_OUTPUT}" 2>&1 &
+ip netns exec "${ROUTER_NS}" "${PYTHON}" "${ROUTER_DIR}/chaos.py" --queue-num 0 --queue-maxlen 128 --resize --log "${QUEUE_LOG}" >"${ROUTER_OUTPUT}" 2>&1 &
 ROUTER_PID=$!
 
 # Wait up to ~5s (50 x 0.1s) for the startup banner that run() prints
@@ -183,14 +213,39 @@ if ! grep -q '"status": "running"' "${ROUTER_OUTPUT}"; then
 fi
 
 # Baseline: with no effects configured, three pings should pass through the
-# router. Only client -> server packets are queued, so this gives 3 queued
-# packets (the echo requests); replies don't go through NFQUEUE.
+# router. Both directions are queued so resize mode can rewrite reverse ACKs.
 echo "Sending three pings through the namespace router..."
 if ! ip netns exec "${CLIENT_NS}" ping -n -c 3 -W 2 10.0.2.2; then
 	echo "Ping through the namespace router failed." >&2
 	cat "${ROUTER_OUTPUT}" >&2
 	exit 1
 fi
+
+# Verify the test apps over the routed data path; reports use a direct
+# client/server management link and bypass NFQUEUE.
+ip netns exec "${SERVER_NS}" env PYTHONPATH="${ROUTER_DIR}" "${PYTHON}" -m apps.server --data-host 10.0.2.2 --report-host 10.0.9.3 >"${APP_OUTPUT}" 2>&1 &
+APP_PID=$!
+for ((attempt = 0; attempt < 50; attempt++)); do
+	if grep -q "report TCP 10.0.9.3:9002" "${APP_OUTPUT}"; then
+		break
+	fi
+	if ! kill -0 "${APP_PID}" 2>/dev/null; then
+		echo "Test application server exited before starting:" >&2
+		cat "${APP_OUTPUT}" >&2
+		exit 1
+	fi
+	sleep 0.1
+done
+if ! grep -q "report TCP 10.0.9.3:9002" "${APP_OUTPUT}"; then
+	echo "Timed out waiting for the test application server:" >&2
+	cat "${APP_OUTPUT}" >&2
+	exit 1
+fi
+for protocol in udp tcp; do
+	result="$(ip netns exec "${CLIENT_NS}" env PYTHONPATH="${ROUTER_DIR}" "${PYTHON}" -m apps.client --protocol "${protocol}" --target 10.0.2.2:9001 --report 10.0.9.3:9002 --count 3 --rate 0 --settle 0.1)"
+	printf '%s\n' "${protocol} app report: ${result}"
+	"${PYTHON}" -c 'import json,sys; result=json.loads(sys.argv[1]); assert (result["good"], result["bad"], result["missing"]) == (3, 0, 0), result' "${result}"
+done
 
 # Switch the running router to 100% loss through its control socket. This runs
 # in the router namespace because the control server listens there on port 9003.
@@ -221,7 +276,8 @@ kill -TERM "${ROUTER_PID}"
 wait "${ROUTER_PID}"
 ROUTER_PID=""
 
-# Verify the log. Expect 4 packets: 3 passed, then 1 dropped, numbered 1 to 4.
+# Verify ping/app traffic passed before the final loss-mode ping, and that the
+# packet counter stayed contiguous across both directions and protocols.
 "${PYTHON}" - "${QUEUE_LOG}" <<'PY'
 import json
 import sys
@@ -232,17 +288,14 @@ records = [
     for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
     if line
 ]
-if len(records) != 4:
-    raise SystemExit(f"Expected 4 NFQUEUE packets, got {len(records)}")
-if [record.get("action") for record in records] != [
-    "passed",
-    "passed",
-    "passed",
-    "dropped",
-]:
-    raise SystemExit("Router actions did not match pass-then-drop test")
-if [record.get("seen") for record in records] != [1, 2, 3, 4]:
-    raise SystemExit("Packet counter did not advance from 1 through 4")
+if len(records) < 7:
+	raise SystemExit(f"Expected at least 7 NFQUEUE packets, got {len(records)}")
+if any(record.get("action") != "passed" for record in records[:6]):
+	raise SystemExit("Baseline ping packets did not all pass")
+if records[-1].get("action") != "dropped":
+	raise SystemExit("Final loss-mode ping was not dropped")
+if [record.get("seen") for record in records] != list(range(1, len(records) + 1)):
+	raise SystemExit("Packet counter did not advance contiguously")
 
-print("PASS: 3 pings passed, then 100% loss dropped the fourth; counter matched.")
+print(f"PASS: baseline pings and app traffic passed, final ping dropped; {len(records)} packets counted.")
 PY

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Sets up a Linux box as a router and steers one direction of traffic
-# (SOURCE -> DESTINATION) into NFQUEUE so the Python chaos router can
-# drop/delay those packets. Configurable via environment variables.
+# Sets up a Linux box as a router and steers selected forwarded traffic into
+# NFQUEUE. BIDIRECTIONAL=1 also queues reverse traffic for TCP ACK rewriting.
 # Usage: sudo SOURCE=10.0.1.2 DESTINATION=10.0.2.2 ./script.sh
 # Exit on any error (-e), unset variable (-u), or failure in a pipeline (pipefail).
 set -euo pipefail
@@ -11,10 +10,19 @@ QUEUE_NUM="${QUEUE_NUM:-0}"
 # Only packets from SOURCE to DESTINATION are queued; the reverse direction is not.
 SOURCE="${SOURCE:-10.0.1.2}"
 DESTINATION="${DESTINATION:-10.0.2.2}"
+# TCP resize needs reverse-direction ACKs in the same NFQUEUE.
+BIDIRECTIONAL="${BIDIRECTIONAL:-0}"
+REVERSE_SOURCE="${REVERSE_SOURCE:-${DESTINATION}}"
+REVERSE_DESTINATION="${REVERSE_DESTINATION:-${SOURCE}}"
 
 # sysctl and iptables both need root.
 if [[ "${EUID}" -ne 0 ]]; then
 	echo "Run this script with sudo." >&2
+	exit 1
+fi
+
+if [[ "${BIDIRECTIONAL}" != "0" && "${BIDIRECTIONAL}" != "1" ]]; then
+	echo "BIDIRECTIONAL must be 0 or 1." >&2
 	exit 1
 fi
 
@@ -30,5 +38,13 @@ sysctl -w net.ipv4.ip_forward=1 >/dev/null
 iptables -C FORWARD -s "${SOURCE}" -d "${DESTINATION}" -j NFQUEUE --queue-num "${QUEUE_NUM}" --queue-bypass >/dev/null 2>&1 ||
 iptables -I FORWARD 1 -s "${SOURCE}" -d "${DESTINATION}" -j NFQUEUE --queue-num "${QUEUE_NUM}" --queue-bypass
 
+if [[ "${BIDIRECTIONAL}" == "1" ]]; then
+	iptables -C FORWARD -s "${REVERSE_SOURCE}" -d "${REVERSE_DESTINATION}" -j NFQUEUE --queue-num "${QUEUE_NUM}" --queue-bypass >/dev/null 2>&1 ||
+	iptables -I FORWARD 1 -s "${REVERSE_SOURCE}" -d "${REVERSE_DESTINATION}" -j NFQUEUE --queue-num "${QUEUE_NUM}" --queue-bypass
+fi
+
 echo "Router forwarding enabled."
 echo "NFQUEUE rule: ${SOURCE} -> ${DESTINATION}, queue ${QUEUE_NUM}."
+if [[ "${BIDIRECTIONAL}" == "1" ]]; then
+	echo "Reverse NFQUEUE rule: ${REVERSE_SOURCE} -> ${REVERSE_DESTINATION}."
+fi
