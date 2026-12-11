@@ -1,10 +1,56 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+
+_SEQ_RE = re.compile(rb'"seq"\s*:\s*(\d+)')
+_RUN_RE = re.compile(rb'"run"\s*:\s*"([^"]{1,64})"')
+
+
+def packet_fields(packet: Any) -> dict[str, Any]:
+    """Protocol, ports and the test apps' run/seq values for one IPv4 packet.
+
+    Lets analysis/compare.py join the router log with the client and server logs.
+    A TCP segment can carry several messages, so "seqs" is a list. Never raises:
+    a packet that can't be parsed simply gets no extra fields.
+    """
+    try:
+        raw = packet.get_payload() if hasattr(packet, "get_payload") else bytes(packet)
+        if len(raw) < 20 or raw[0] >> 4 != 4:
+            return {}
+        ihl = (raw[0] & 0x0F) * 4
+        proto = raw[9]
+        if proto == 17:
+            name, data_at = "udp", ihl + 8
+        elif proto == 6:
+            name, data_at = "tcp", ihl + (raw[ihl + 12] >> 4) * 4
+        else:
+            return {"proto": proto}
+        fields: dict[str, Any] = {
+            "proto": name,
+            "sport": int.from_bytes(raw[ihl:ihl + 2], "big"),
+            "dport": int.from_bytes(raw[ihl + 2:ihl + 4], "big"),
+        }
+        if name == "tcp":
+            fields["tcp_seq"] = int.from_bytes(raw[ihl + 4:ihl + 8], "big")
+            flags = raw[ihl + 13]
+            fields["flags"] = "".join(c for bit, c in ((1, "F"), (2, "S"), (4, "R"), (8, "P"), (16, "A")) if flags & bit)
+        payload = raw[data_at:]
+        fields["payload_len"] = len(payload)
+        seqs = [int(s) for s in _SEQ_RE.findall(payload)]
+        if seqs:
+            fields["seqs"] = seqs
+        run = _RUN_RE.search(payload)
+        if run:
+            fields["run"] = run.group(1).decode("ascii", "replace")
+        return fields
+    except Exception:
+        return {}
 
 
 class RouterLog:
@@ -44,6 +90,7 @@ class RouterLog:
         # Optional fields: only present when the packet/caller supplies them.
         if hasattr(packet, "hw_protocol"):
             record["hw_protocol"] = packet.hw_protocol
+        record.update(packet_fields(packet))
         if delay_ms is not None:
             record["delay_ms"] = round(delay_ms, 3)
         if seen is not None:

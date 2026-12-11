@@ -140,9 +140,12 @@ ip -n "${ROUTER_NS}" address add 10.0.1.1/24 dev "${ROUTER_LEFT_VETH}"
 ip -n "${ROUTER_NS}" address add 10.0.2.1/24 dev "${ROUTER_RIGHT_VETH}"
 ip -n "${SERVER_NS}" address add 10.0.2.2/24 dev "${SERVER_VETH}"
 
-# Intended to bring up loopback and the veth in each namespace. Each
-# "namespace interface" pair is read from a string. (See the note after this script.)
-for item in "${CLIENT_NS} lo ${CLIENT_NS} ${CLIENT_VETH} ${ROUTER_NS} lo ${ROUTER_NS} ${ROUTER_LEFT_VETH} ${ROUTER_NS} ${ROUTER_RIGHT_VETH} ${SERVER_NS} lo ${SERVER_NS} ${SERVER_VETH}"; do
+# Bring up loopback and the veth in each namespace. Each list item is one
+# "namespace interface" pair, so every pair is its own quoted string.
+for item in \
+	"${CLIENT_NS} lo" "${CLIENT_NS} ${CLIENT_VETH}" \
+	"${ROUTER_NS} lo" "${ROUTER_NS} ${ROUTER_LEFT_VETH}" "${ROUTER_NS} ${ROUTER_RIGHT_VETH}" \
+	"${SERVER_NS} lo" "${SERVER_NS} ${SERVER_VETH}"; do
 	read -r namespace interface <<<"${item}"
 	ip -n "${namespace}" link set "${interface}" up
 done
