@@ -34,8 +34,12 @@ HELP = """Commands (each is sent as one JSON line and acknowledged):
   drop <n>                  discard the next n packets
   drop <seconds>s           discard all packets for N seconds
   drop #<id>                discard held packet <id>
-  reorder <n>               hold a packet until n later packets have passed
-  intercept                 hold packets instead of forwarding
+  reorder <percent 0-100>   hold back this share of packets so later ones overtake them
+  reorder_gap <n>           how many later packets pass a held one (default 2)
+  corrupt <mode> [percent]  corrupt packets: mode flip | flip-bad (percent default 100)
+  corrupt rewrite <old> <new> [percent]   replace text <old> with <new> in packets
+  stall <seconds>           hold all packets for N seconds, then release them in order
+  intercept                hold packets instead of forwarding
   list | show <id>          held packets
   release <id> | release all   forward held packet(s)
   stats                     router counters and current settings
@@ -77,14 +81,37 @@ def parse_command(line: str) -> Dict[str, Any]:
         if args:
             raise UsageError("usage: " + name)
         return {"cmd": name}
-    if name in ("loss", "delay", "jitter", "reorder"):
+    if name in ("loss", "delay", "jitter", "reorder", "reorder_gap"):
         if len(args) != 1:
             raise UsageError("usage: %s <value>" % name)
-        if name == "loss":
-            return {"cmd": name, "value": _num(args[0], "loss percent", 0, 100)}
-        if name == "reorder":
-            return {"cmd": name, "value": _int(args[0], "reorder count")}
+        if name in ("loss", "reorder"):
+            return {"cmd": name, "value": _num(args[0], name + " percent", 0, 100)}
+        if name == "reorder_gap":
+            return {"cmd": name, "value": _int(args[0], "reorder gap")}
         return {"cmd": name, "value": _num(args[0], name + " ms", 0)}
+    if name == "stall":
+        if len(args) != 1:
+            raise UsageError("usage: stall <seconds>")
+        return {"cmd": "stall", "value": _num(args[0].rstrip("s"), "stall seconds", positive=True)}
+    if name == "corrupt":
+        usage = "usage: corrupt flip|flip-bad [percent] | corrupt rewrite <old> <new> [percent]"
+        if not args:
+            raise UsageError(usage)
+        mode = args[0].lower()
+        if mode in ("flip", "flip-bad"):
+            if len(args) > 2:
+                raise UsageError(usage)
+            request = {"cmd": "corrupt", "mode": mode}
+            rest = args[1:]
+        elif mode == "rewrite":
+            if len(args) not in (3, 4):
+                raise UsageError(usage)
+            request = {"cmd": "corrupt", "mode": mode, "old": args[1], "new": args[2]}
+            rest = args[3:]
+        else:
+            raise UsageError(usage)
+        request["value"] = _num(rest[0], "corrupt percent", 0, 100) if rest else 100
+        return request
     if name == "drop":
         if len(args) != 1:
             raise UsageError("usage: drop <n> | drop <seconds>s | drop #<id>")

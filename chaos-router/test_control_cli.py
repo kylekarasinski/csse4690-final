@@ -29,17 +29,21 @@ class ParseTests(unittest.TestCase):
 		cases = {
 			"pass": {"cmd": "pass"}, "loss 20": {"cmd": "loss", "value": 20},
 			"delay 100": {"cmd": "delay", "value": 100}, "jitter 30": {"cmd": "jitter", "value": 30},
-			"reorder 3": {"cmd": "reorder", "value": 3}, "drop 5": {"cmd": "drop", "value": 5},
+			"reorder 3": {"cmd": "reorder", "value": 3}, "reorder_gap 4": {"cmd": "reorder_gap", "value": 4}, "drop 5": {"cmd": "drop", "value": 5},
 			"drop 2s": {"cmd": "drop", "value": "2s"}, "drop #7": {"cmd": "drop", "id": 7},
 			"intercept": {"cmd": "intercept"}, "release 4": {"cmd": "release", "id": 4},
 			"release all": {"cmd": "release", "id": "all"}, "stats": {"cmd": "stats"},
+			"stall 2": {"cmd": "stall", "value": 2}, "stall 1.5s": {"cmd": "stall", "value": 1.5},
+			"corrupt flip": {"cmd": "corrupt", "mode": "flip", "value": 100},
+			"corrupt flip-bad 25": {"cmd": "corrupt", "mode": "flip-bad", "value": 25},
+			"corrupt rewrite cat dog 50": {"cmd": "corrupt", "mode": "rewrite", "old": "cat", "new": "dog", "value": 50},
 		}
 		for line, expected in cases.items():
 			with self.subTest(line=line):
 				self.assertEqual(cli.parse_command(line), expected)
 
 	def test_bad_input_is_rejected_before_sending(self):
-		for line in ("", "bogus", "loss", "loss abc", "loss 101", "delay -5", "drop 0", "reorder 1.5", "release x"):
+		for line in ("", "bogus", "loss", "loss abc", "loss 101", "delay -5", "drop 0", "reorder 101", "reorder_gap 0", "stall 0", "corrupt", "corrupt melt", "corrupt rewrite cat", "corrupt flip 150", "release x"):
 			with self.subTest(line=line):
 				with self.assertRaises(cli.UsageError):
 					cli.parse_command(line)
@@ -59,12 +63,19 @@ class LiveTests(unittest.TestCase):
 				self.assertEqual(cli.run_line(link, "intercept"), 0)
 				self.assertEqual(cli.run_line(link, "release all"), 0)
 				self.assertEqual(cli.run_line(link, "stats"), 0)
-				self.assertEqual(cli.run_line(link, "reorder 2"), 1)  # router build has no reorder yet
-			self.assertEqual(state.settings(), {"loss": 0.2, "delay_ms": 150.0, "jitter_ms": 30.0})
+				self.assertEqual(cli.run_line(link, "reorder 10"), 0)
+				self.assertEqual(cli.run_line(link, "reorder_gap 3"), 0)
+				self.assertEqual(cli.run_line(link, "corrupt rewrite cat dog 50"), 0)
+				self.assertEqual(cli.run_line(link, "stall 0.2"), 0)
+			settings = state.settings()
+			expected = {"loss": 0.2, "delay_ms": 150.0, "jitter_ms": 30.0, "reorder": 0.1, "reorder_gap": 3.0, "corrupt": 0.5}
+			self.assertEqual({key: settings[key] for key in expected}, expected)
+			self.assertEqual(state.corruption(), ("rewrite", b"cat", b"dog"))
 			text = out.getvalue()
 			self.assertIn("ACK  loss 20", text)
 			self.assertIn("counters", text)
-			self.assertIn("REJECTED  reorder 2 -> router says: unknown command", text)
+			self.assertIn("ACK  reorder 10", text)
+			self.assertIn("ACK  stall 0.2", text)
 			with contextlib.redirect_stdout(io.StringIO()):
 				cli.run_line(link, "pass")
 			self.assertEqual(state.settings()["loss"], 0.0)
