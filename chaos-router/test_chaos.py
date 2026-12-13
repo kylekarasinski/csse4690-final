@@ -1,11 +1,13 @@
 import contextlib
 import io
 import json
+import random
 import signal
 import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
@@ -17,6 +19,8 @@ from apps.server import Server
 from router.chaos import PacketScheduler, make_callback, run
 from router.control import ControlServer
 from router.log import RouterLog
+from router.corrupt import apply_corruption, flip_bits, plan_corruption, rewrite_bytes
+from router.reorder import ReorderBuffer, release
 from router.state import RouterState
 
 
@@ -53,6 +57,32 @@ class FakePacket:
 
 	def set_payload(self, payload: bytes) -> None:
 		self.payload = payload
+
+
+class RawBytesPacket:
+	"""Minimal packet wrapping raw IP bytes, for tests that inspect the rewritten bytes."""
+
+	def __init__(self, data: bytes) -> None:
+		self.data = data
+
+	def get_payload(self) -> bytes:
+		return self.data
+
+	def set_payload(self, data: bytes) -> None:
+		self.data = bytes(data)
+
+
+class OrderedFakePacket(FakePacket):
+	"""FakePacket that appends its name to a shared list when accepted, to check release order."""
+
+	def __init__(self, name: str, accepted_order: list) -> None:
+		super().__init__()
+		self.name = name
+		self.accepted_order = accepted_order
+
+	def accept(self) -> None:
+		super().accept()
+		self.accepted_order.append(self.name)
 
 
 class FakeScheduler:
@@ -344,6 +374,241 @@ class ChaosRouterTests(unittest.TestCase):
 		# Scheduled with (packet, delay in seconds, "seen" number 1).
 		self.assertEqual(scheduler.scheduled, [(packet, 0.05, 1)])
 		self.assertEqual(state.stats()["delayed"], 1)
+
+	def test_reorder_releases_held_packet_after_gap(self) -> None:
+		state = RouterState()
+		state.update_settings({"reorder": 1, "reorder_gap": 2})
+		accepted_order: list = []
+		packets = [OrderedFakePacket(name, accepted_order) for name in ("p1", "p2", "p3")]
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / "router.jsonl"
+			callback = make_callback(state, FakeScheduler(), RouterLog(str(path)), reorder_buffer=ReorderBuffer())
+			# Hold back only the first packet; the next two pass normally.
+			with patch("router.state.should_reorder", side_effect=[True, False, False]):
+				for packet in packets:
+					callback(packet)
+			records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+		# p1 waits for two later packets, so it arrives last.
+		self.assertEqual(accepted_order, ["p2", "p3", "p1"])
+		self.assertTrue(packets[0].retained)
+		self.assertEqual(state.stats()["reordered"], 1)
+		self.assertEqual(state.stats()["passed"], 3)
+		# Logged as "reordered" on arrival and "passed" with delay_ms on release,
+		# the same pattern as delayed packets, so compare.py counts it once.
+		self.assertEqual(records[0]["action"], "reordered")
+		self.assertEqual(records[-1]["action"], "passed")
+		self.assertIsNotNone(records[-1]["delay_ms"])
+
+	def test_reorder_timeout_releases_packet_when_traffic_stops(self) -> None:
+		buffer = ReorderBuffer()
+		packet = FakePacket()
+		buffer.hold(packet, seen=1, gap=5, timeout_seconds=0)
+		# No later packets arrive, but the zero timeout has already passed.
+		due = buffer.expired()
+
+		self.assertEqual([entry.packet for entry in due], [packet])
+		self.assertEqual(len(buffer), 0)
+
+	def test_reorder_settings_are_validated_and_labelled(self) -> None:
+		state = RouterState()
+		# Tuning knobs with non-zero defaults must not make the mode look active.
+		self.assertEqual(state.mode(), "pass")
+		for bad in ({"reorder": 1.5}, {"reorder_gap": 0}, {"reorder_gap": 1.5}):
+			with self.subTest(bad=bad), self.assertRaises(ValueError):
+				state.update_settings(bad)
+		state.update_settings({"reorder": 0.2, "reorder_gap": 3})
+		self.assertEqual(state.mode(), "reorder")
+
+	def test_reorder_control_command_and_pass_releases_held(self) -> None:
+		state = RouterState()
+		buffer = ReorderBuffer()
+		packet = FakePacket()
+		buffer.hold(packet, seen=1, gap=5, timeout_seconds=60)
+		server = ControlServer(("127.0.0.1", 0), state, RouterLog(None), reorder_buffer=buffer)
+		thread = threading.Thread(target=server.serve_forever)
+		thread.start()
+		try:
+			with socket.create_connection(server.server_address) as connection:
+				stream = connection.makefile("rwb")
+				replies = []
+				for request in ({"cmd": "reorder", "value": 20}, {"cmd": "pass"}):
+					stream.write((json.dumps(request) + "\n").encode())
+					stream.flush()
+					replies.append(json.loads(stream.readline()))
+		finally:
+			server.shutdown()
+			server.server_close()
+			thread.join()
+
+		# Sent as a percent (20), stored as a fraction (0.2) before pass reset it.
+		self.assertEqual(replies[0]["mode"], "reorder")
+		self.assertEqual(replies[1]["released"], 1)
+		self.assertTrue(packet.accepted)
+		self.assertEqual(state.settings()["reorder"], 0)
+
+	def test_flip_bits_changes_exactly_the_requested_bits(self) -> None:
+		original = b"router test"
+		for count in (1, 3, 8):
+			with self.subTest(count=count):
+				flipped = flip_bits(original, count, random.Random(7))
+				changed = sum(bin(a ^ b).count("1") for a, b in zip(original, flipped))
+				self.assertEqual(len(flipped), len(original))
+				self.assertEqual(changed, count)
+		# Asking for more bits than exist flips every bit.
+		self.assertEqual(flip_bits(b"\x00", 50, random.Random(7)), b"\xff")
+
+	def test_rewrite_bytes_and_corruption_validation(self) -> None:
+		self.assertEqual(rewrite_bytes(b"a router, a router", b"router", b"ROUTER"), b"a ROUTER, a ROUTER")
+		state = RouterState()
+		for mode, old, new in (("scramble", b"", b""), ("rewrite", b"", b""), ("rewrite", b"abc", b"abcd")):
+			with self.subTest(mode=mode, old=old, new=new), self.assertRaises(ValueError):
+				state.set_corruption(mode, old, new)
+		# A failed command leaves the previous mode in place.
+		self.assertEqual(state.corruption(), ("flip", b"", b""))
+		for bad in ({"corrupt": 2}, {"corrupt_bits": 0}):
+			with self.subTest(bad=bad), self.assertRaises(ValueError):
+				state.update_settings(bad)
+
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for packet rewrite tests")
+	def test_flip_keeps_valid_checksum_and_flip_bad_breaks_it(self) -> None:
+		from scapy.layers.inet import IP, TCP, UDP
+
+		def checksum_valid(raw: bytes, layer) -> bool:
+			# Rebuild the packet with the checksum cleared, so Scapy recomputes
+			# it, and compare with the checksum actually on the packet.
+			packet = IP(raw)
+			sent = packet[layer].chksum
+			del packet[layer].chksum
+			return IP(bytes(packet))[layer].chksum == sent
+
+		original_payload = b"router test payload"
+		for layer, header in ((UDP, UDP(sport=41000, dport=5000)), (TCP, TCP(sport=41000, dport=5000, flags="PA", seq=1000))):
+			for mode, expect_valid in (("flip", True), ("flip-bad", False)):
+				with self.subTest(layer=layer.__name__, mode=mode):
+					packet = RawBytesPacket(bytes(IP(src="10.0.1.2", dst="10.0.2.2") / header / original_payload))
+					planned = plan_corruption(packet, mode, bits=2)
+					apply_corruption(packet, mode, planned)
+					self.assertEqual(bytes(IP(packet.data)[layer].payload), planned)
+					self.assertNotEqual(planned, original_payload)
+					self.assertEqual(checksum_valid(packet.data, layer), expect_valid)
+
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for packet rewrite tests")
+	def test_corrupt_callback_logs_readable_seq_then_corrupts(self) -> None:
+		from scapy.layers.inet import IP, UDP
+
+		state = RouterState()
+		state.set_corruption("rewrite", b'"seq": 7', b'"seq": 8')
+		state.update_settings({"corrupt": 1})
+		packet = FakePacket()
+		packet.payload = bytes(IP(src="10.0.1.2", dst="10.0.2.2") / UDP(sport=41000, dport=5000) / b'{"run": "r1", "seq": 7}')
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / "router.jsonl"
+			callback = make_callback(state, FakeScheduler(), RouterLog(str(path)))
+			callback(packet)
+			record = json.loads(path.read_text(encoding="utf-8").strip())
+
+		# The log line was written before the change, so it holds the original seq.
+		self.assertEqual(record["seqs"], [7])
+		self.assertEqual(record["corrupt"], "rewrite")
+		self.assertEqual(bytes(IP(packet.payload)[UDP].payload), b'{"run": "r1", "seq": 8}')
+		self.assertTrue(packet.accepted)
+		self.assertEqual(state.stats()["corrupted"], 1)
+
+	def test_corrupt_control_command_sets_mode_and_rejects_bad_input(self) -> None:
+		state = RouterState()
+		server = ControlServer(("127.0.0.1", 0), state, RouterLog(None))
+		thread = threading.Thread(target=server.serve_forever)
+		thread.start()
+		try:
+			with socket.create_connection(server.server_address) as connection:
+				stream = connection.makefile("rwb")
+				replies = []
+				for request in (
+					{"cmd": "corrupt", "mode": "flip-bad", "value": 25},
+					{"cmd": "corrupt", "mode": "rewrite", "old": "abc", "new": "abcd"},
+					{"cmd": "corrupt", "mode": "flip", "value": 150},
+				):
+					stream.write((json.dumps(request) + "\n").encode())
+					stream.flush()
+					replies.append(json.loads(stream.readline()))
+		finally:
+			server.shutdown()
+			server.server_close()
+			thread.join()
+
+		self.assertEqual(replies[0]["mode"], "corrupt")
+		self.assertEqual(replies[0]["corruption"]["mode"], "flip-bad")
+		self.assertFalse(replies[1]["ok"])
+		self.assertFalse(replies[2]["ok"])
+		# The rejected commands left the first setup unchanged.
+		self.assertEqual(state.corruption()[0], "flip-bad")
+		self.assertEqual(state.settings()["corrupt"], 0.25)
+
+	def test_stall_holds_matching_packets_then_releases_in_order(self) -> None:
+		state = RouterState()
+		state.update_settings({"loss": 1})
+		state.start_stall(60)
+		stall_buffer = ReorderBuffer()
+		accepted_order: list = []
+		packets = [OrderedFakePacket(name, accepted_order) for name in ("p1", "p2", "p3")]
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / "router.jsonl"
+			router_log = RouterLog(str(path))
+			callback = make_callback(state, FakeScheduler(), router_log, stall_buffer=stall_buffer)
+			for packet in packets:
+				callback(packet)
+			# Nothing passes during the stall, and loss=1 is not applied to stalled packets.
+			self.assertEqual(accepted_order, [])
+			self.assertEqual(state.stats()["stalled"], 3)
+			self.assertEqual(state.stats()["dropped"], 0)
+			self.assertEqual(state.mode(), "stall")
+			release(stall_buffer.take_all(), state, router_log)
+			records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+		self.assertEqual(accepted_order, ["p1", "p2", "p3"])
+		self.assertEqual([record["action"] for record in records[:3]], ["stalled"] * 3)
+		self.assertTrue(all(record["delay_ms"] is not None for record in records[3:]))
+
+	def test_stall_window_ends_by_itself_and_rejects_bad_durations(self) -> None:
+		state = RouterState()
+		deadline = state.start_stall(0.01)
+		self.assertEqual(state.stall_deadline(), deadline)
+		time.sleep(0.02)
+		self.assertIsNone(state.stall_deadline())
+		self.assertEqual(state.mode(), "pass")
+		for bad in (0, -1, float("nan"), float("inf"), True):
+			with self.subTest(bad=bad), self.assertRaises(ValueError):
+				state.start_stall(bad)
+
+	def test_stall_control_command_and_pass_releases_stalled(self) -> None:
+		state = RouterState()
+		stall_buffer = ReorderBuffer()
+		packet = FakePacket()
+		server = ControlServer(("127.0.0.1", 0), state, RouterLog(None), stall_buffer=stall_buffer)
+		thread = threading.Thread(target=server.serve_forever)
+		thread.start()
+		try:
+			with socket.create_connection(server.server_address) as connection:
+				stream = connection.makefile("rwb")
+				replies = []
+				for request in ({"cmd": "stall", "value": 30}, {"cmd": "stall", "value": "soon"}, {"cmd": "pass"}):
+					if request["cmd"] == "pass":
+						# Simulate a packet that arrived during the stall.
+						stall_buffer.hold(packet, seen=1, gap=1, timeout_seconds=30)
+					stream.write((json.dumps(request) + "\n").encode())
+					stream.flush()
+					replies.append(json.loads(stream.readline()))
+		finally:
+			server.shutdown()
+			server.server_close()
+			thread.join()
+
+		self.assertEqual(replies[0]["mode"], "stall")
+		self.assertFalse(replies[1]["ok"])
+		self.assertEqual(replies[2]["released"], 1)
+		self.assertTrue(packet.accepted)
+		self.assertIsNone(state.stall_deadline())
 
 	def test_scheduler_releases_retained_packets_on_shutdown(self) -> None:
 		state = RouterState()

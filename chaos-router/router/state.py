@@ -7,10 +7,11 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .effects import DEFAULTS, decide
+from .corrupt import MODES as CORRUPT_MODES
+from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, should_corrupt, should_reorder
 
 # The only valid counter names.
-_COUNTERS = ("seen", "passed", "dropped", "delayed", "corrupted")
+_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "stalled", "corrupted")
 DEFAULT_MAX_HELD_PACKETS = 256
 
 
@@ -41,6 +42,13 @@ class RouterState:
         self._max_held_packets = max_held_packets
         self._drop_remaining = 0
         self._drop_until = 0.0
+        # Corruption kind and rewrite text. The chance itself is the "corrupt"
+        # setting; these are kept apart because they are text, not numbers.
+        self._corrupt_mode = "flip"
+        self._rewrite_old = b""
+        self._rewrite_new = b""
+        # time.monotonic() value when the current stall ends; 0 means no stall.
+        self._stall_until = 0.0
         # Counter returns 0 for missing keys, so counters need no initialization.
         self._counts: Counter[str] = Counter()
 
@@ -74,9 +82,12 @@ class RouterState:
             # Rejects NaN/inf (which would break random comparisons) and negatives.
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{key} must be finite and non-negative")
-            # loss is a probability, so it's capped at 1 (100%).
-            if key == "loss" and value > 1:
-                raise ValueError("loss must be between 0 and 1")
+            # Probabilities (loss, reorder) are capped at 1 (100%).
+            if key in FRACTION_KEYS and value > 1:
+                raise ValueError(f"{key} must be between 0 and 1")
+            # Counts (reorder_gap) must be whole numbers with a minimum.
+            if key in INTEGER_MINIMUMS and (not value.is_integer() or value < INTEGER_MINIMUMS[key]):
+                raise ValueError(f"{key} must be a whole number of at least {INTEGER_MINIMUMS[key]}")
             validated[key] = value
 
         # Apply the whole batch under one lock so readers never see a half-applied update.
@@ -91,6 +102,33 @@ class RouterState:
         """
         # Snapshot first, then decide outside the lock so the RNG work doesn't block other threads.
         return decide(self.settings())
+
+    def should_reorder(self) -> bool:
+        """Decide whether one packet is held back for reordering (see effects.should_reorder)."""
+        return should_reorder(self.settings())
+
+    def should_corrupt(self) -> bool:
+        """Decide whether one packet is corrupted (see effects.should_corrupt)."""
+        return should_corrupt(self.settings())
+
+    def set_corruption(self, mode: str, old: bytes = b"", new: bytes = b"") -> None:
+        """Choose the corruption mode, plus the text to swap for "rewrite"."""
+        if mode not in CORRUPT_MODES:
+            raise ValueError(f"corruption mode must be one of: {', '.join(CORRUPT_MODES)}")
+        if mode == "rewrite":
+            if not old:
+                raise ValueError("rewrite needs the text to replace (old)")
+            if len(old) != len(new):
+                raise ValueError("rewrite text must keep the same length (old and new)")
+        with self._lock:
+            self._corrupt_mode = mode
+            self._rewrite_old = old
+            self._rewrite_new = new
+
+    def corruption(self) -> tuple[str, bytes, bytes]:
+        """Return (mode, old, new) for the current corruption setup."""
+        with self._lock:
+            return self._corrupt_mode, self._rewrite_old, self._rewrite_new
 
     def record(self, counter: str) -> int:
         """Increment a named counter and return its new value (used as the "seen" sequence number)."""
@@ -111,11 +149,13 @@ class RouterState:
         with self._lock:
             if self._intercept:
                 return "intercept"
+            if self._stall_until > time.monotonic():
+                return "stall"
             if self._drop_remaining > 0 or self._drop_until > time.monotonic():
                 return "drop"
         settings = self.settings()
-        # Any setting above zero is active; strip "_ms" so keys read "delay"/"jitter".
-        active = [key.removesuffix("_ms") for key, value in settings.items() if value > 0]
+        # Any effect above zero is active; strip "_ms" so keys read "delay"/"jitter".
+        active = [key.removesuffix("_ms") for key in EFFECT_KEYS if settings[key] > 0]
         return "+".join(active) if active else "pass"
 
     def set_intercept(self, enabled: bool) -> None:
@@ -159,6 +199,26 @@ class RouterState:
         with self._lock:
             self._drop_remaining = count or 0
             self._drop_until = time.monotonic() + seconds if seconds is not None else 0.0
+
+    def start_stall(self, seconds: float) -> float:
+        """Hold every matching packet for the next `seconds`; return when the stall ends (monotonic)."""
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("stall duration must be finite and positive")
+        with self._lock:
+            self._stall_until = time.monotonic() + seconds
+            return self._stall_until
+
+    def stall_deadline(self) -> float | None:
+        """Return when the current stall ends (monotonic), or None when no stall is active."""
+        with self._lock:
+            if self._stall_until > time.monotonic():
+                return self._stall_until
+            return None
+
+    def clear_stall(self) -> None:
+        """End any stall early. Packets already held are released by the caller."""
+        with self._lock:
+            self._stall_until = 0.0
 
     def clear_drop(self) -> None:
         with self._lock:
