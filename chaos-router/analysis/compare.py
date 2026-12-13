@@ -29,6 +29,9 @@ from typing import Any
 
 COLORS = {"udp": "#257de0", "tcp": "#f47230"}  # validated categorical slots 1 and 2
 INK, INK2, GRID = "#1f1f1f", "#6b6b6b", "#e6e6e6"
+# Seconds after a run's last send during which a stray server copy still counts as that run's
+# (covers in-flight, delayed and stalled packets; the client waits 3 s for reports by default).
+RUN_MARGIN_S = 5.0
 
 
 def read_jsonl(paths: list[str]) -> list[dict[str, Any]]:
@@ -76,20 +79,52 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
         elif ev in ("report", "no_report") and (run, seq) not in verdict:
             verdict[(run, seq)] = r.get("verdict") if ev == "report" else "NO REPORT"
 
+    # Time window of each run, per protocol: first send to last send plus a margin
+    # for late arrivals. Runs are sequential, so a timestamp falls in at most one.
+    windows: dict[str, list[tuple[float, float, str]]] = defaultdict(list)
+    for run, info in runs.items():
+        times = [t for (rn, _), t in sent.items() if rn == run]
+        if times:
+            windows[info["proto"]].append((min(times), max(times) + RUN_MARGIN_S, run))
+
+    def run_at(proto: Any, when: Any) -> str | None:
+        when = epoch(when)
+        if when is None:
+            return None
+        matches = [(start, run) for start, end, run in windows.get(proto, []) if start <= when <= end]
+        return max(matches)[1] if matches else None
+
     arrivals: dict[str, list[tuple[float, int]]] = defaultdict(list)   # run -> (recv_at, seq) intact
     first_good: dict[tuple[str, int], float] = {}
     bad_seen: dict[tuple[str, int], int] = defaultdict(int)
     copies: dict[tuple[str, int], int] = defaultdict(int)
+    reattributed = 0
+    garbled_copies: dict[tuple[str, int], int] = defaultdict(int)  # copies that arrived with a bad run id
     for r in server:
-        if r.get("event") != "recv" or r.get("run") is None or r.get("seq") is None:
+        if r.get("event") != "recv" or r.get("seq") is None:
             continue
-        key = (r["run"], r["seq"])
+        run = r.get("run")
+        if run not in runs and not r.get("hash_ok"):
+            # Corruption can hit the message's own "run" field, leaving it missing
+            # or garbled in the server log. Assign the copy to the run of the same
+            # protocol that was in progress when it arrived.
+            run = run_at(r.get("proto"), r.get("recv_at"))
+            if run is not None:
+                reattributed += 1
+                garbled_copies[(run, r["seq"])] += 1
+        if run is None:
+            continue
+        r = {**r, "run": run}
+        key = (run, r["seq"])
         copies[key] += 1
         if r.get("hash_ok"):
             arrivals[r["run"]].append((r["recv_at"], r["seq"]))
             first_good.setdefault(key, r["recv_at"])
         else:
             bad_seen[key] += 1
+    if reattributed:
+        print(f"note: {reattributed} corrupted server copies had a missing or garbled run id; "
+              "assigned to the run in progress when they arrived")
 
     actions: dict[tuple[str, int], list[str]] = defaultdict(list)
     router_delay: dict[tuple[str, int], float] = {}
@@ -162,7 +197,11 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
             cv = verdict.get(key)
             if cv == "GOOD" and key not in first_good:
                 flag("client got GOOD but server has no intact copy")
-            if cv == "NO REPORT" and delivered:
+            # If every copy reached the server with a garbled run id, the server's
+            # report carried that id too, so the client could not match it.
+            # NO REPORT is then expected, not a disagreement between the logs.
+            report_lost_to_corruption = delivered and garbled_copies.get(key, 0) == copies.get(key, 0)
+            if cv == "NO REPORT" and delivered and not report_lost_to_corruption:
                 flag("client timed out but server did receive it (late report)")
 
         # arrival-order metrics on intact copies
