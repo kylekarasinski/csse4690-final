@@ -4,6 +4,7 @@ import argparse
 import heapq
 import itertools
 import json
+import select
 import signal
 import sys
 import threading
@@ -163,11 +164,15 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 		# Startup banner; reports the actual bound port (useful if control_port was 0).
 		print(json.dumps({"status": "running", "queue": queue_num, "maxlen": queue_maxlen, "control": f"{control_host}:{control_server.server_address[1]}", "log": log_path}), flush=True)
 
-		# Poll non-blockingly so the loop can notice `stopping` promptly;
-		# the short wait avoids busy-spinning and exits early when stopping is set.
+		# Sleep until the kernel has a packet for us, then handle every packet
+		# waiting (run(block=False) drains the queue). Polling on a timer instead
+		# made each packet wait for the next tick, adding up to 10 ms of delay.
+		# The 0.1 s select timeout only bounds how long a stop request can take.
+		queue_fd = queue.get_fd()
 		while not stopping.is_set():
-			queue.run(block=False)
-			stopping.wait(0.01)
+			ready, _, _ = select.select([queue_fd], [], [], 0.1)
+			if ready:
+				queue.run(block=False)
 	finally:
 		# Cleanup order: stop the control server, flush the scheduler (accepting
 		# any still-delayed packets), unbind the queue, then print final stats.

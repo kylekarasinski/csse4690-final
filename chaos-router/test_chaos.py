@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import signal
 import socket
 import sys
@@ -64,6 +65,13 @@ class FakeQueue:
 		self.blocking = True
 		self.run_calls = 0
 		self.unbound = False
+		# A pipe with one byte in it stands in for the netlink socket, so
+		# run()'s select() sees a packet waiting and calls queue.run().
+		self._read_fd, self._write_fd = os.pipe()
+		os.write(self._write_fd, b"x")
+
+	def get_fd(self) -> int:
+		return self._read_fd
 
 	def bind(self, queue_num, callback, max_len=1024) -> None:
 		# Signature matches the real binding's bind(queue_num, callback, max_len=...).
@@ -78,6 +86,8 @@ class FakeQueue:
 
 	def unbind(self) -> None:
 		self.unbound = True
+		os.close(self._read_fd)
+		os.close(self._write_fd)
 
 
 class ChaosRouterTests(unittest.TestCase):
