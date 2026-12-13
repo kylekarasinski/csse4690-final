@@ -7,10 +7,10 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .effects import DEFAULTS, decide
+from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, should_reorder
 
 # The only valid counter names.
-_COUNTERS = ("seen", "passed", "dropped", "delayed", "corrupted")
+_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "corrupted")
 DEFAULT_MAX_HELD_PACKETS = 256
 
 
@@ -74,9 +74,12 @@ class RouterState:
             # Rejects NaN/inf (which would break random comparisons) and negatives.
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{key} must be finite and non-negative")
-            # loss is a probability, so it's capped at 1 (100%).
-            if key == "loss" and value > 1:
-                raise ValueError("loss must be between 0 and 1")
+            # Probabilities (loss, reorder) are capped at 1 (100%).
+            if key in FRACTION_KEYS and value > 1:
+                raise ValueError(f"{key} must be between 0 and 1")
+            # Counts (reorder_gap) must be whole numbers with a minimum.
+            if key in INTEGER_MINIMUMS and (not value.is_integer() or value < INTEGER_MINIMUMS[key]):
+                raise ValueError(f"{key} must be a whole number of at least {INTEGER_MINIMUMS[key]}")
             validated[key] = value
 
         # Apply the whole batch under one lock so readers never see a half-applied update.
@@ -91,6 +94,10 @@ class RouterState:
         """
         # Snapshot first, then decide outside the lock so the RNG work doesn't block other threads.
         return decide(self.settings())
+
+    def should_reorder(self) -> bool:
+        """Decide whether one packet is held back for reordering (see effects.should_reorder)."""
+        return should_reorder(self.settings())
 
     def record(self, counter: str) -> int:
         """Increment a named counter and return its new value (used as the "seen" sequence number)."""
@@ -114,8 +121,8 @@ class RouterState:
             if self._drop_remaining > 0 or self._drop_until > time.monotonic():
                 return "drop"
         settings = self.settings()
-        # Any setting above zero is active; strip "_ms" so keys read "delay"/"jitter".
-        active = [key.removesuffix("_ms") for key, value in settings.items() if value > 0]
+        # Any effect above zero is active; strip "_ms" so keys read "delay"/"jitter".
+        active = [key.removesuffix("_ms") for key in EFFECT_KEYS if settings[key] > 0]
         return "+".join(active) if active else "pass"
 
     def set_intercept(self, enabled: bool) -> None:

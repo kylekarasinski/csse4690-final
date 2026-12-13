@@ -14,6 +14,7 @@ from typing import Any
 from .control import ControlServer
 from .log import RouterLog
 from .packet import TCPResizeTracker, packet_details
+from .reorder import ReorderBuffer, release
 from .state import RouterState
 
 
@@ -92,8 +93,11 @@ class PacketScheduler:
 			self._state.record("passed")
 
 
-def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog, tcp_tracker: TCPResizeTracker | None = None):
-	"""Build the per-packet NFQUEUE callback, closed over shared state, scheduler, and log."""
+def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog, tcp_tracker: TCPResizeTracker | None = None, reorder_buffer: ReorderBuffer | None = None):
+	"""Build the per-packet NFQUEUE callback, closed over shared state, scheduler, and log.
+
+	reorder_buffer is optional: without one, the reorder effect is off.
+	"""
 	def handle(packet: Any) -> None:
 		# "seen" returns this packet's sequence number among all packets seen.
 		seen = state.record("seen")
@@ -131,7 +135,15 @@ def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: Ro
 			router_log.write(packet, "dropped", seen=seen)
 			packet.drop()
 			state.record("dropped")
-		elif delay_seconds > 0:
+			return
+		if matches and reorder_buffer is not None and state.should_reorder():
+			settings = state.settings()
+			# hold() returns False when the buffer is full; the packet then continues normally.
+			if reorder_buffer.hold(packet, seen, int(settings["reorder_gap"]), settings["reorder_timeout_ms"] / 1000):
+				state.record("reordered")
+				router_log.write(packet, "reordered", seen=seen)
+				return
+		if delay_seconds > 0:
 			# Verdict is deferred: the scheduler accepts the packet later.
 			state.record("delayed")
 			router_log.write(packet, "delayed", delay_seconds * 1000, seen)
@@ -140,6 +152,11 @@ def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: Ro
 			router_log.write(packet, "passed", seen=seen)
 			packet.accept()
 			state.record("passed")
+		# This packet went past any held-back ones, so count them down and
+		# release those that are due. Released after this packet's verdict,
+		# so they really do arrive after it.
+		if matches and reorder_buffer is not None:
+			release(reorder_buffer.packet_passed(), state, router_log)
 
 	return handle
 
@@ -168,6 +185,7 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 	router_log = RouterLog(log_path)
 	queue = NetfilterQueue()
 	scheduler = PacketScheduler(state, router_log)
+	reorder_buffer = ReorderBuffer(max_held_packets)
 	# Set by the signal handler to tell the main loop to exit.
 	stopping = threading.Event()
 	control_server: ControlServer | None = None
@@ -188,10 +206,10 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 	signal.signal(signal.SIGUSR1, lambda _signum, _frame: print_stats(state))
 
 	try:
-		queue.bind(queue_num, make_callback(state, scheduler, router_log, tcp_tracker), max_len=queue_maxlen)
+		queue.bind(queue_num, make_callback(state, scheduler, router_log, tcp_tracker, reorder_buffer), max_len=queue_maxlen)
 		bound = True
 		# Control server runs in a daemon thread so it can't block process exit.
-		control_server = ControlServer((control_host, control_port), state, router_log, stopping, checksum_mode, tcp_tracker, resize_enabled)
+		control_server = ControlServer((control_host, control_port), state, router_log, stopping, checksum_mode, tcp_tracker, resize_enabled, reorder_buffer)
 		control_thread = threading.Thread(target=control_server.serve_forever, name="control-server", daemon=True)
 		control_thread.start()
 
@@ -202,6 +220,8 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 		# the short wait avoids busy-spinning and exits early when stopping is set.
 		while not stopping.is_set():
 			queue.run(block=False)
+			# Release held-back packets whose timeout passed (e.g. traffic stopped).
+			release(reorder_buffer.expired(), state, router_log)
 			stopping.wait(0.01)
 	finally:
 		# Cleanup order: stop control, flush delayed and intercepted packets,
@@ -211,6 +231,7 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 			control_server.server_close()
 			control_thread.join()
 		scheduler.close()
+		release(reorder_buffer.take_all(), state, router_log)
 		for _packet_id, held in state.take_all_held():
 			try:
 				if tcp_tracker is not None:

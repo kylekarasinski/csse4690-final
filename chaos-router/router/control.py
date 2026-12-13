@@ -9,11 +9,13 @@ from typing import Any
 from .effects import DEFAULTS
 from .log import RouterLog
 from .packet import TCPResizeTracker, edit_udp_payload, packet_details
+from .reorder import ReorderBuffer, release
 from .state import RouterState
 
 # Maps the short command name to the RouterState setting it controls.
-# "loss" is sent as a percentage and converted to a fraction in _dispatch.
-_DIRECT_SETTINGS = {"loss": "loss", "delay": "delay_ms", "jitter": "jitter_ms"}
+_DIRECT_SETTINGS = {"loss": "loss", "delay": "delay_ms", "jitter": "jitter_ms", "reorder": "reorder", "reorder_gap": "reorder_gap"}
+# Commands sent as a percentage (e.g. 20) and stored as a fraction (0.2).
+_PERCENT_COMMANDS = frozenset({"loss", "reorder"})
 
 
 class ControlRequestHandler(socketserver.StreamRequestHandler):
@@ -133,6 +135,7 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			state.set_intercept(False)
 			state.clear_drop()
 			self._release_all()
+			self._release_reordered()
 			if self.server.stop_event is not None:
 				self.server.stop_event.set()
 			return {"ok": True, "mode": "pass", "stopping": True}
@@ -144,7 +147,7 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 				return {"ok": False, "error": "no settings supplied"}
 			settings = state.update_settings(updates)
 			return {"ok": True, "settings": settings}
-		# {"cmd": "loss"|"delay"|"jitter", "value": N}: shortcut for one setting.
+		# {"cmd": "loss"|"delay"|"jitter"|"reorder"|"reorder_gap", "value": N}: shortcut for one setting.
 		if command in _DIRECT_SETTINGS:
 			if "value" not in request:
 				return {"ok": False, "error": "value is required"}
@@ -158,8 +161,8 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 				raise ValueError(f"{command} value must be a number") from exc
 			# Echo back the value as the client sent it (before any unit conversion).
 			response_value = value
-			if command == "loss":
-				# Client sends loss as a percent (e.g. 5); state stores a fraction (0.05).
+			if command in _PERCENT_COMMANDS:
+				# Client sends a percent (e.g. 5); state stores a fraction (0.05).
 				value /= 100
 			# Return value is unused; the reply reports mode() and the echoed value instead.
 			settings = state.update_settings({_DIRECT_SETTINGS[command]: value})
@@ -169,7 +172,7 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			settings = state.update_settings(DEFAULTS)
 			state.set_intercept(False)
 			state.clear_drop()
-			released = self._release_all()["released"]
+			released = self._release_all()["released"] + self._release_reordered()
 			return {"ok": True, "mode": "pass", "settings": settings, "released": released}
 		# {"cmd": "stats"}: packet counters plus current settings.
 		if command == "stats":
@@ -238,6 +241,12 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			released += 1
 		return {"ok": True, "released": released, "dropped": dropped}
 
+	def _release_reordered(self) -> int:
+		"""Release every packet held back by the reorder effect; return the count."""
+		if self.server.reorder_buffer is None:
+			return 0
+		return release(self.server.reorder_buffer.take_all(), self.server.router_state, self.server.router_log)
+
 	def _reply(self, response: dict[str, Any]) -> None:
 		"""Send one JSON object as a single newline-terminated line."""
 		self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
@@ -254,7 +263,7 @@ class ControlServer(socketserver.ThreadingTCPServer):
 	# Shared with every handler via self.server.router_state.
 	router_state: RouterState
 
-	def __init__(self, address: tuple[str, int], state: RouterState, router_log: RouterLog | None = None, stop_event: threading.Event | None = None, checksum_mode: str = "fix", tcp_tracker: TCPResizeTracker | None = None, resize_enabled: bool = False) -> None:
+	def __init__(self, address: tuple[str, int], state: RouterState, router_log: RouterLog | None = None, stop_event: threading.Event | None = None, checksum_mode: str = "fix", tcp_tracker: TCPResizeTracker | None = None, resize_enabled: bool = False, reorder_buffer: ReorderBuffer | None = None) -> None:
 		# Set before super().__init__ so it exists as soon as the socket is bound
 		# and a client could connect.
 		self.router_state = state
@@ -263,4 +272,5 @@ class ControlServer(socketserver.ThreadingTCPServer):
 		self.checksum_mode = checksum_mode
 		self.tcp_tracker = tcp_tracker
 		self.resize_enabled = resize_enabled
+		self.reorder_buffer = reorder_buffer
 		super().__init__(address, ControlRequestHandler)

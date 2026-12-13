@@ -17,6 +17,7 @@ from apps.server import ChaosTestServer
 from router.chaos import PacketScheduler, make_callback, run
 from router.control import ControlServer
 from router.log import RouterLog
+from router.reorder import ReorderBuffer
 from router.state import RouterState
 
 
@@ -53,6 +54,19 @@ class FakePacket:
 
 	def set_payload(self, payload: bytes) -> None:
 		self.payload = payload
+
+
+class OrderedFakePacket(FakePacket):
+	"""FakePacket that appends its name to a shared list when accepted, to check release order."""
+
+	def __init__(self, name: str, accepted_order: list) -> None:
+		super().__init__()
+		self.name = name
+		self.accepted_order = accepted_order
+
+	def accept(self) -> None:
+		super().accept()
+		self.accepted_order.append(self.name)
 
 
 class FakeScheduler:
@@ -308,6 +322,78 @@ class ChaosRouterTests(unittest.TestCase):
 		# Scheduled with (packet, delay in seconds, "seen" number 1).
 		self.assertEqual(scheduler.scheduled, [(packet, 0.05, 1)])
 		self.assertEqual(state.stats()["delayed"], 1)
+
+	def test_reorder_releases_held_packet_after_gap(self) -> None:
+		state = RouterState()
+		state.update_settings({"reorder": 1, "reorder_gap": 2})
+		accepted_order: list = []
+		packets = [OrderedFakePacket(name, accepted_order) for name in ("p1", "p2", "p3")]
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / "router.jsonl"
+			callback = make_callback(state, FakeScheduler(), RouterLog(str(path)), reorder_buffer=ReorderBuffer())
+			# Hold back only the first packet; the next two pass normally.
+			with patch("router.state.should_reorder", side_effect=[True, False, False]):
+				for packet in packets:
+					callback(packet)
+			records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+		# p1 waits for two later packets, so it arrives last.
+		self.assertEqual(accepted_order, ["p2", "p3", "p1"])
+		self.assertTrue(packets[0].retained)
+		self.assertEqual(state.stats()["reordered"], 1)
+		self.assertEqual(state.stats()["passed"], 3)
+		# Logged as "reordered" on arrival and "passed" with delay_ms on release,
+		# the same pattern as delayed packets, so compare.py counts it once.
+		self.assertEqual(records[0]["action"], "reordered")
+		self.assertEqual(records[-1]["action"], "passed")
+		self.assertIsNotNone(records[-1]["delay_ms"])
+
+	def test_reorder_timeout_releases_packet_when_traffic_stops(self) -> None:
+		buffer = ReorderBuffer()
+		packet = FakePacket()
+		buffer.hold(packet, seen=1, gap=5, timeout_seconds=0)
+		# No later packets arrive, but the zero timeout has already passed.
+		due = buffer.expired()
+
+		self.assertEqual([entry.packet for entry in due], [packet])
+		self.assertEqual(len(buffer), 0)
+
+	def test_reorder_settings_are_validated_and_labelled(self) -> None:
+		state = RouterState()
+		# Tuning knobs with non-zero defaults must not make the mode look active.
+		self.assertEqual(state.mode(), "pass")
+		for bad in ({"reorder": 1.5}, {"reorder_gap": 0}, {"reorder_gap": 1.5}):
+			with self.subTest(bad=bad), self.assertRaises(ValueError):
+				state.update_settings(bad)
+		state.update_settings({"reorder": 0.2, "reorder_gap": 3})
+		self.assertEqual(state.mode(), "reorder")
+
+	def test_reorder_control_command_and_pass_releases_held(self) -> None:
+		state = RouterState()
+		buffer = ReorderBuffer()
+		packet = FakePacket()
+		buffer.hold(packet, seen=1, gap=5, timeout_seconds=60)
+		server = ControlServer(("127.0.0.1", 0), state, RouterLog(None), reorder_buffer=buffer)
+		thread = threading.Thread(target=server.serve_forever)
+		thread.start()
+		try:
+			with socket.create_connection(server.server_address) as connection:
+				stream = connection.makefile("rwb")
+				replies = []
+				for request in ({"cmd": "reorder", "value": 20}, {"cmd": "pass"}):
+					stream.write((json.dumps(request) + "\n").encode())
+					stream.flush()
+					replies.append(json.loads(stream.readline()))
+		finally:
+			server.shutdown()
+			server.server_close()
+			thread.join()
+
+		# Sent as a percent (20), stored as a fraction (0.2) before pass reset it.
+		self.assertEqual(replies[0]["mode"], "reorder")
+		self.assertEqual(replies[1]["released"], 1)
+		self.assertTrue(packet.accepted)
+		self.assertEqual(state.settings()["reorder"], 0)
 
 	def test_scheduler_releases_retained_packets_on_shutdown(self) -> None:
 		state = RouterState()
