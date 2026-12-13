@@ -21,6 +21,7 @@ from router.chaos import PacketScheduler, make_callback, run
 from router.control import ControlServer
 from router.log import RouterLog
 from router.corrupt import apply_corruption, flip_bits, plan_corruption, rewrite_bytes
+from router.effects import link_schedule
 from router.reorder import ReorderBuffer, release
 from router.state import RouterState
 
@@ -619,6 +620,49 @@ class ChaosRouterTests(unittest.TestCase):
 		self.assertEqual(replies[2]["released"], 1)
 		self.assertTrue(packet.accepted)
 		self.assertIsNone(state.stall_deadline())
+
+	def test_link_schedule_caps_rate_and_drops_when_queue_is_full(self) -> None:
+		# 1000 bytes at 8 kbps = 8000 bits / 8000 bits per second = 1 second on the link.
+		self.assertEqual(link_schedule(now=10.0, link_free_at=0.0, size_bytes=1000, kbps=8, queue_limit_ms=1500), (1.0, 11.0))
+		# A second packet arriving at the same moment waits for the first, then takes 1 s itself.
+		self.assertEqual(link_schedule(now=10.0, link_free_at=11.0, size_bytes=1000, kbps=8, queue_limit_ms=1500), (2.0, 12.0))
+		# A third would queue for 2 s, past the 1.5 s limit: the queue is full, so it is dropped.
+		self.assertIsNone(link_schedule(now=10.0, link_free_at=12.0, size_bytes=1000, kbps=8, queue_limit_ms=1500))
+
+	def test_bandwidth_callback_queues_in_order_and_drops_overflow(self) -> None:
+		state = RouterState()
+		# FakePacket is 4 bytes = 32 bits, so 0.032 kbps gives exactly 1 s per packet.
+		state.update_settings({"bandwidth_kbps": 0.032, "bandwidth_queue_ms": 1500})
+		scheduler = FakeScheduler()
+		packets = [FakePacket(), FakePacket(), FakePacket()]
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / "router.jsonl"
+			callback = make_callback(state, scheduler, RouterLog(str(path)))
+			for packet in packets:
+				callback(packet)
+			records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+		# Packets 1 and 2 are scheduled about 1 s and 2 s out, in arrival order.
+		self.assertEqual([entry[0] for entry in scheduler.scheduled], packets[:2])
+		self.assertAlmostEqual(scheduler.scheduled[0][1], 1.0, places=2)
+		self.assertAlmostEqual(scheduler.scheduled[1][1], 2.0, places=2)
+		# Packet 3 would have queued for about 2 s, past the 1.5 s limit.
+		self.assertTrue(packets[2].dropped)
+		self.assertEqual(records[2]["reason"], "bandwidth")
+		self.assertIn("bandwidth_ms", records[0])
+		self.assertEqual(state.stats()["throttled"], 2)
+		self.assertEqual(state.stats()["dropped"], 1)
+		self.assertEqual(state.mode(), "bandwidth")
+
+	def test_bandwidth_zero_means_no_cap(self) -> None:
+		state = RouterState()
+		self.assertEqual(state.bandwidth_wait(1500), 0.0)
+		packet = FakePacket()
+		callback = make_callback(state, FakeScheduler(), RouterLog(None))
+		callback(packet)
+		self.assertTrue(packet.accepted)
+		self.assertEqual(state.stats()["throttled"], 0)
+		self.assertEqual(state.mode(), "pass")
 
 	def test_scheduler_releases_retained_packets_on_shutdown(self) -> None:
 		state = RouterState()

@@ -187,6 +187,20 @@ def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: Ro
 				router_log.write(packet, "reordered", seen=seen, extra=extra)
 				_apply_corruption(state, packet, corruption)
 				return
+		# Bandwidth cap: reserve time on the simulated link. The wait is added on
+		# top of any delay, and a full queue drops the packet like a real router.
+		if matches:
+			size = packet.get_payload_len() if hasattr(packet, "get_payload_len") else len(packet.get_payload())
+			wait = state.bandwidth_wait(size)
+			if wait is None:
+				router_log.write(packet, "dropped", seen=seen, extra={"reason": "bandwidth"})
+				packet.drop()
+				state.record("dropped")
+				return
+			if wait > 0:
+				state.record("throttled")
+				delay_seconds += wait
+				extra = {**(extra or {}), "bandwidth_ms": round(wait * 1000, 3)}
 		if delay_seconds > 0:
 			# Verdict is deferred: the scheduler accepts the packet later.
 			state.record("delayed")

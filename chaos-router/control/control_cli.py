@@ -39,6 +39,7 @@ HELP = """Commands (each is sent as one JSON line and acknowledged):
   corrupt <mode> [percent]  corrupt packets: mode flip | flip-bad (percent default 100)
   corrupt rewrite <old> <new> [percent]   replace text <old> with <new> in packets
   stall <seconds>           hold all packets for N seconds, then release them in order
+  bandwidth <kbps>          cap the link speed (0 = no cap); queued packets wait, a full queue drops
   intercept                hold packets instead of forwarding
   list | show <id>          held packets
   release <id> | release all   forward held packet(s)
@@ -81,13 +82,15 @@ def parse_command(line: str) -> Dict[str, Any]:
         if args:
             raise UsageError("usage: " + name)
         return {"cmd": name}
-    if name in ("loss", "delay", "jitter", "reorder", "reorder_gap"):
+    if name in ("loss", "delay", "jitter", "reorder", "reorder_gap", "bandwidth"):
         if len(args) != 1:
             raise UsageError("usage: %s <value>" % name)
         if name in ("loss", "reorder"):
             return {"cmd": name, "value": _num(args[0], name + " percent", 0, 100)}
         if name == "reorder_gap":
             return {"cmd": name, "value": _int(args[0], "reorder gap")}
+        if name == "bandwidth":
+            return {"cmd": name, "value": _num(args[0], "bandwidth kbps", 0)}
         return {"cmd": name, "value": _num(args[0], name + " ms", 0)}
     if name == "stall":
         if len(args) != 1:

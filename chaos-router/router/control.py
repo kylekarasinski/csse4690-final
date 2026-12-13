@@ -13,7 +13,7 @@ from .reorder import ReorderBuffer, release
 from .state import RouterState
 
 # Maps the short command name to the RouterState setting it controls.
-_DIRECT_SETTINGS = {"loss": "loss", "delay": "delay_ms", "jitter": "jitter_ms", "reorder": "reorder", "reorder_gap": "reorder_gap"}
+_DIRECT_SETTINGS = {"loss": "loss", "delay": "delay_ms", "jitter": "jitter_ms", "reorder": "reorder", "reorder_gap": "reorder_gap", "bandwidth": "bandwidth_kbps"}
 # Commands sent as a percentage (e.g. 20) and stored as a fraction (0.2).
 _PERCENT_COMMANDS = frozenset({"loss", "reorder"})
 
@@ -186,7 +186,7 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 				return {"ok": False, "error": "no settings supplied"}
 			settings = state.update_settings(updates)
 			return {"ok": True, "settings": settings}
-		# {"cmd": "loss"|"delay"|"jitter"|"reorder"|"reorder_gap", "value": N}: shortcut for one setting.
+		# {"cmd": "loss"|"delay"|"jitter"|"reorder"|"reorder_gap"|"bandwidth", "value": N}: shortcut for one setting.
 		if command in _DIRECT_SETTINGS:
 			if "value" not in request:
 				return {"ok": False, "error": "value is required"}

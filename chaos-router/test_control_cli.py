@@ -37,13 +37,14 @@ class ParseTests(unittest.TestCase):
 			"corrupt flip": {"cmd": "corrupt", "mode": "flip", "value": 100},
 			"corrupt flip-bad 25": {"cmd": "corrupt", "mode": "flip-bad", "value": 25},
 			"corrupt rewrite cat dog 50": {"cmd": "corrupt", "mode": "rewrite", "old": "cat", "new": "dog", "value": 50},
+			"bandwidth 64": {"cmd": "bandwidth", "value": 64}, "bandwidth 0": {"cmd": "bandwidth", "value": 0},
 		}
 		for line, expected in cases.items():
 			with self.subTest(line=line):
 				self.assertEqual(cli.parse_command(line), expected)
 
 	def test_bad_input_is_rejected_before_sending(self):
-		for line in ("", "bogus", "loss", "loss abc", "loss 101", "delay -5", "drop 0", "reorder 101", "reorder_gap 0", "stall 0", "corrupt", "corrupt melt", "corrupt rewrite cat", "corrupt flip 150", "release x"):
+		for line in ("", "bogus", "loss", "loss abc", "loss 101", "delay -5", "drop 0", "reorder 101", "reorder_gap 0", "stall 0", "corrupt", "corrupt melt", "corrupt rewrite cat", "corrupt flip 150", "release x", "bandwidth", "bandwidth -1", "bandwidth fast"):
 			with self.subTest(line=line):
 				with self.assertRaises(cli.UsageError):
 					cli.parse_command(line)
@@ -67,8 +68,9 @@ class LiveTests(unittest.TestCase):
 				self.assertEqual(cli.run_line(link, "reorder_gap 3"), 0)
 				self.assertEqual(cli.run_line(link, "corrupt rewrite cat dog 50"), 0)
 				self.assertEqual(cli.run_line(link, "stall 0.2"), 0)
+				self.assertEqual(cli.run_line(link, "bandwidth 64"), 0)
 			settings = state.settings()
-			expected = {"loss": 0.2, "delay_ms": 150.0, "jitter_ms": 30.0, "reorder": 0.1, "reorder_gap": 3.0, "corrupt": 0.5}
+			expected = {"loss": 0.2, "delay_ms": 150.0, "jitter_ms": 30.0, "reorder": 0.1, "reorder_gap": 3.0, "corrupt": 0.5, "bandwidth_kbps": 64.0}
 			self.assertEqual({key: settings[key] for key in expected}, expected)
 			self.assertEqual(state.corruption(), ("rewrite", b"cat", b"dog"))
 			text = out.getvalue()

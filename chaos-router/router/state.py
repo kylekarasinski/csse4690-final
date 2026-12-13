@@ -8,10 +8,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .corrupt import MODES as CORRUPT_MODES
-from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, should_corrupt, should_reorder
+from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, link_schedule, should_corrupt, should_reorder
 
 # The only valid counter names.
-_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "stalled", "corrupted")
+_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "stalled", "throttled", "corrupted")
 DEFAULT_MAX_HELD_PACKETS = 256
 
 
@@ -49,6 +49,8 @@ class RouterState:
         self._rewrite_new = b""
         # time.monotonic() value when the current stall ends; 0 means no stall.
         self._stall_until = 0.0
+        # time.monotonic() value when the simulated capped link is next free.
+        self._link_free_at = 0.0
         # Counter returns 0 for missing keys, so counters need no initialization.
         self._counts: Counter[str] = Counter()
 
@@ -111,6 +113,24 @@ class RouterState:
         """Decide whether one packet is corrupted (see effects.should_corrupt)."""
         return should_corrupt(self.settings())
 
+    def bandwidth_wait(self, size_bytes: int) -> float | None:
+        """Reserve the capped link for one packet (see effects.link_schedule).
+
+        Returns the seconds to hold the packet (0.0 when there is no cap), or
+        None when the link's queue is full and the packet should be dropped.
+        """
+        settings = self.settings()
+        kbps = settings["bandwidth_kbps"]
+        if kbps <= 0:
+            return 0.0
+        # Under the lock, so two packets can never reserve the same link time.
+        with self._lock:
+            scheduled = link_schedule(time.monotonic(), self._link_free_at, size_bytes, kbps, settings["bandwidth_queue_ms"])
+            if scheduled is None:
+                return None
+            wait, self._link_free_at = scheduled
+            return wait
+
     def set_corruption(self, mode: str, old: bytes = b"", new: bytes = b"") -> None:
         """Choose the corruption mode, plus the text to swap for "rewrite"."""
         if mode not in CORRUPT_MODES:
@@ -154,8 +174,8 @@ class RouterState:
             if self._drop_remaining > 0 or self._drop_until > time.monotonic():
                 return "drop"
         settings = self.settings()
-        # Any effect above zero is active; strip "_ms" so keys read "delay"/"jitter".
-        active = [key.removesuffix("_ms") for key in EFFECT_KEYS if settings[key] > 0]
+        # Any effect above zero is active; strip the unit so keys read "delay", "bandwidth".
+        active = [key.removesuffix("_ms").removesuffix("_kbps") for key in EFFECT_KEYS if settings[key] > 0]
         return "+".join(active) if active else "pass"
 
     def set_intercept(self, enabled: bool) -> None:
