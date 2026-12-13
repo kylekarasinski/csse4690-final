@@ -292,6 +292,96 @@ Owners come from the proposal, with the router changes added. Everyone writes th
 
 **Interface between Elijah and Kyle.** Agree one function early: the router calls it once per packet and gets back an action (forward, drop, hold for N ms, edit). Kyle writes the effects behind it in `effects.py`; Elijah writes the router around it.
 
+### 17A. Member todo lists
+
+#### Elijah Jorgensen — Router and Integration
+
+- [ ] Set up and confirm the VM or namespace topology, IP forwarding, routes and IP tables rules.
+- [ ] Implement the NFQUEUE hook and packet counter in `router/chaos.py`.
+- [ ] Agree the per-packet effects interface with Kyle and integrate `router/effects.py`.
+- [ ] Implement passthrough and packet logging with packet in/out timestamps and actions.
+- [ ] Implement UDP and TCP packet interception, held-packet storage, lock protection and timer releases.
+- [ ] Implement `list`, `show`, `edit`, `release`, `drop`, `release all`, `stats` and clean `quit`.
+- [ ] Implement UDP `drop`, `delay`, interception, held-packet editing and release.
+- [ ] Implement TCP drop, delay and interception while preserving retransmission behavior.
+- [ ] Implement length-changing TCP edits behind `--resize`, including connection offsets and reverse-direction ACK rewriting.
+- [ ] Disable packet offloading and TCP SACK/timestamps in the test environment as needed.
+- [ ] Integrate the control server, shared state, client/server apps and analysis logs.
+- [ ] Complete the full end-to-end system by Sun Dec 6.
+- [ ] Verify milestones 1, 3, 5, 6, 7, 8b and 9; fix router bugs during the feature-freeze week.
+- [ ] Prepare the router explanation and write the technical-report section for this work.
+
+**Due Nov 30:** topology, forwarding, and NFQUEUE passthrough with a working packet counter.  
+**Due Dec 6:** UDP intercept/edit/release, TCP drop/delay/intercept, `--resize`, and the full end-to-end system.
+
+#### Kyle Karasinski — Chaos Effects and Server Reporting
+
+- [ ] Agree the per-packet action interface with Elijah and implement the initial `effects.py` function.
+- [ ] Implement loss and verify that UDP drops match the configured percentage.
+- [ ] Implement delay and jitter for UDP and TCP.
+- [ ] Implement reorder, bandwidth, stall and reset actions.
+- [ ] Implement `flip`, `flip-bad` and same-length `rewrite` corruption modes.
+- [ ] Implement UDP and TCP server logging and sequence/arrival hash validation.
+- [ ] Implement `GOOD`, `BAD` and `NO REPORT` reporting over the management network.
+- [ ] Add the per-run summary for missing, out-of-order and jittered messages.
+- [ ] Verify each effect against the router log and server report.
+- [ ] Implement and test UDP loss/delay for the Nov 30 progress deliverable.
+- [ ] Implement UDP and TCP jitter, reorder and corruption by Sun Dec 6.
+- [ ] Complete server/reporting work and confirm that a report arrives after every run.
+- [ ] Help run the feature-freeze experiment set and investigate any disagreement in the three views.
+- [ ] Prepare the effects/reporting explanation and write the technical-report section for this work.
+
+**Due Nov 30:** UDP loss and delay modes working.  
+**Due Dec 6:** jitter, reorder, corruption, server, and good/bad report complete.
+
+#### Christopher Wrona — Client, Analysis and Experiments
+
+- [ ] Write down and confirm the shared JSON message format, ports and management addresses.
+- [ ] Implement the UDP client/server message format with sequence number, timestamp and SHA-256 hash.
+- [ ] Implement the TCP client/server message format with one numbered message per line.
+- [ ] Add client and server logs for sent, received, parsed and hash-matched results.
+- [ ] Record a no-router UDP/TCP baseline in the agreed environment.
+- [ ] Implement `analysis/compare.py` to join client, router and server logs by sequence number.
+- [ ] Calculate loss, delay, jitter and reordering metrics from the joined logs.
+- [ ] Generate UDP versus TCP graphs under identical chaos settings.
+- [ ] Run the milestone 2 baseline and confirm each message receives a good/bad report.
+- [ ] Complete log joining and initial analysis by Sun Dec 6.
+- [ ] Complete experiments and graphs by Dec 9 for feature freeze.
+- [ ] Finish analysis and graphs by Sun Dec 13.
+- [ ] Help assemble the poster and demo video backup.
+- [ ] Prepare the measurement and analysis explanation and write the technical-report section for this work.
+
+**Due Nov 30:** numbered, timestamped, hashed client traffic and a no-router baseline.  
+**Due Dec 6:** `compare.py` joins all three logs.
+
+#### Cassius Williams — Control Interface
+
+- [ ] Write down and confirm the control transport and management-network address.
+- [ ] Implement `control/control_cli.py` to send JSON commands and display acknowledgments.
+- [ ] Implement live modes: pass, loss, drop, delay, jitter, reorder and intercept/release actions.
+- [ ] Implement corruption, filter, bandwidth, stall and reset commands as the core features become available.
+- [ ] Send `stats` on a timer and display live router counters.
+- [ ] Send `ping` periodically and report when the router fails to respond.
+- [ ] Handle connection errors and show the router's acknowledgement clearly.
+- [ ] Provide the Nov 30 demo command that changes one setting and shows its acknowledgment.
+- [ ] Complete acknowledgments, live stats and health check by Sun Dec 6.
+- [ ] Test every command on the separate control interface during the live demo run.
+- [ ] Prepare the control-interface explanation and write the technical-report section for this work.
+
+**Due Nov 30:** send one command and show the router acknowledgment.  
+**Due Dec 6:** acknowledgments, live stats and health check complete.
+
+#### Shared team tasks
+
+- [ ] Complete and confirm JSON format, ports and management addresses by Nov 25.
+- [ ] Confirm that all members have a working Linux VM or namespace environment.
+- [ ] Prepare and deliver the Nov 30 progress update and status Gantt chart.
+- [ ] Run the full end-to-end system and rehearse the demo twice.
+- [ ] Complete all experiments and feature freeze fixes by Wed Dec 9.
+- [ ] Assemble the poster and demo backup video by Sun Dec 13.
+- [ ] Run the project demo on Mon Dec 14.
+- [ ] Prepare individual explanations and the technical report for the Thu Dec 17 exam.
+
 ## 18. Schedule
 
 Dates are the proposal's course dates. Deliverables are rebased to the router design; milestone numbers refer to section 10. Today is Nov 26, so the Nov 30 row is four days out.

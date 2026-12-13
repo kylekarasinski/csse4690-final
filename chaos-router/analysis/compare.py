@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Join the client, router and server logs by (run, seq); compute loss, delay,
+jitter and reordering; check the three views agree; draw UDP versus TCP graphs.
+
+    python analysis/compare.py --client logs/client.jsonl --server logs/server.jsonl \
+        --router logs/router.jsonl --out results/
+
+Writes results/summary.csv (one row per run), results/messages.csv (one row per
+message), results/mismatches.csv (three-way disagreements) and PNG graphs.
+
+Metric definitions:
+  loss        sent but never received intact (RFC 7680 style, per run)
+  delay       server recv_at - client sent_at, first intact copy (RFC 7679).
+              Only meaningful when client and server share a clock (namespaces).
+  jitter      mean |delay[i] - delay[i-1]| over consecutive received seqs (IPDV, RFC 3393)
+  reordered   arrivals with a seq lower than one already received (RFC 4737)
+Label runs with the client's --label, e.g. "loss=10", "delay=200", to get sweep graphs.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import statistics
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+COLORS = {"udp": "#257de0", "tcp": "#f47230"}  # validated categorical slots 1 and 2
+INK, INK2, GRID = "#1f1f1f", "#6b6b6b", "#e6e6e6"
+
+
+def read_jsonl(paths: list[str]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for path in paths:
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    print(f"warning: skipped bad line in {path}")
+    return rows
+
+
+def epoch(value: Any) -> float | None:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def pct(n: float, d: float) -> float | None:
+    return round(100 * n / d, 2) if d else None
+
+
+def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    runs: dict[str, dict[str, Any]] = {}
+    sent: dict[tuple[str, int], float] = {}
+    verdict: dict[tuple[str, int], str] = {}
+    for r in client:
+        run = r.get("run")
+        if run is None:
+            continue
+        info = runs.setdefault(run, {"run": run, "proto": r.get("proto"), "label": r.get("label", "")})
+        ev, seq = r.get("event"), r.get("seq")
+        if ev == "start":
+            info["start"] = r.get("at")
+        elif ev == "sent":
+            sent[(run, seq)] = r["sent_at"]
+        elif ev in ("report", "no_report") and (run, seq) not in verdict:
+            verdict[(run, seq)] = r.get("verdict") if ev == "report" else "NO REPORT"
+
+    arrivals: dict[str, list[tuple[float, int]]] = defaultdict(list)   # run -> (recv_at, seq) intact
+    first_good: dict[tuple[str, int], float] = {}
+    bad_seen: dict[tuple[str, int], int] = defaultdict(int)
+    copies: dict[tuple[str, int], int] = defaultdict(int)
+    for r in server:
+        if r.get("event") != "recv" or r.get("run") is None or r.get("seq") is None:
+            continue
+        key = (r["run"], r["seq"])
+        copies[key] += 1
+        if r.get("hash_ok"):
+            arrivals[r["run"]].append((r["recv_at"], r["seq"]))
+            first_good.setdefault(key, r["recv_at"])
+        else:
+            bad_seen[key] += 1
+
+    actions: dict[tuple[str, int], list[str]] = defaultdict(list)
+    router_delay: dict[tuple[str, int], float] = {}
+    for r in router:
+        run = r.get("run")
+        # A delayed packet is logged twice: "delayed" on arrival, then "passed"
+        # (with delay_ms) on release. Count only the arrival decision.
+        if r.get("action") == "passed" and r.get("delay_ms") is not None:
+            continue
+        for seq in r.get("seqs", []) if run else []:
+            actions[(run, seq)].append(r.get("action", "?"))
+            if r.get("action") == "delayed" and r.get("delay_ms") is not None:
+                router_delay.setdefault((run, seq), r["delay_ms"])
+    # Router checks only apply to runs the router actually logged (a baseline
+    # run without the router, or traffic outside the NFQUEUE rule, has none).
+    router_runs = {run for run, _ in actions}
+
+    messages, summaries, mismatches = [], [], []
+    for run, info in runs.items():
+        seqs = sorted(s for (rn, s) in sent if rn == run)
+        delays: list[float] = []
+        for seq in seqs:
+            key = (run, seq)
+            d = (first_good[key] - sent[key]) * 1000 if key in first_good else None
+            acts = actions.get(key, [])
+            row = {
+                "run": run, "proto": info["proto"], "label": info["label"], "seq": seq,
+                "sent_at": sent[key], "recv_at": first_good.get(key), "delay_ms": round(d, 3) if d is not None else None,
+                "copies_received": copies.get(key, 0), "bad_copies": bad_seen.get(key, 0),
+                "client_verdict": verdict.get(key), "router_actions": "|".join(acts),
+                "router_delay_ms": router_delay.get(key),
+            }
+            messages.append(row)
+            if d is not None:
+                delays.append(d)
+
+            # ---- three-way checks ----
+            def flag(problem: str) -> None:
+                mismatches.append({"run": run, "proto": info["proto"], "seq": seq, "problem": problem,
+                                   "router_actions": row["router_actions"], "client_verdict": row["client_verdict"],
+                                   "copies_received": row["copies_received"]})
+            delivered = copies.get(key, 0) > 0
+            if run in router_runs:
+                if not acts and delivered:
+                    flag("server received a message the router never logged")
+                elif acts and all(a == "dropped" for a in acts) and delivered:
+                    flag("router dropped every copy but server received it")
+                elif info["proto"] == "udp" and any(a != "dropped" for a in acts) and not delivered:
+                    flag("router forwarded it but server never received it")
+            cv = verdict.get(key)
+            if cv == "GOOD" and key not in first_good:
+                flag("client got GOOD but server has no intact copy")
+            if cv == "NO REPORT" and delivered:
+                flag("client timed out but server did receive it (late report)")
+
+        # arrival-order metrics on intact copies
+        order = [s for _, s in sorted(arrivals.get(run, []))]
+        reordered, highest = 0, -1
+        for s in order:
+            if s < highest:
+                reordered += 1
+            highest = max(highest, s)
+        by_seq = [(s, (first_good[(run, s)] - sent[(run, s)]) * 1000) for s in seqs if (run, s) in first_good]
+        ipdv = [abs(by_seq[i][1] - by_seq[i - 1][1]) for i in range(1, len(by_seq))]
+        n = len(seqs)
+        received = sum(1 for s in seqs if (run, s) in first_good)
+        vc = [verdict.get((run, s)) for s in seqs]
+        all_acts = [a for s in seqs for a in actions.get((run, s), [])]
+        summaries.append({
+            "run": run, "proto": info["proto"], "label": info["label"], "sent": n,
+            "received_intact": received, "loss_pct": pct(n - received, n),
+            "bad_copies": sum(bad_seen.get((run, s), 0) for s in seqs),
+            "duplicates": sum(max(0, copies.get((run, s), 0) - 1) for s in seqs),
+            "reordered": reordered, "reordered_pct": pct(reordered, len(order)),
+            "delay_mean_ms": round(statistics.fmean(delays), 3) if delays else None,
+            "delay_p50_ms": round(statistics.median(delays), 3) if delays else None,
+            "delay_p95_ms": round(sorted(delays)[int(0.95 * (len(delays) - 1))], 3) if delays else None,
+            "delay_max_ms": round(max(delays), 3) if delays else None,
+            "jitter_ms": round(statistics.fmean(ipdv), 3) if ipdv else None,
+            "good": vc.count("GOOD"), "bad": vc.count("BAD"), "no_report": vc.count("NO REPORT"),
+            "router_seen": len(all_acts), "router_dropped": all_acts.count("dropped"),
+            "router_delayed": all_acts.count("delayed"),
+            # TCP: the router sees a seq more than once when vm1 retransmits it
+            "router_retransmits": sum(max(0, len(actions.get((run, s), [])) - 1) for s in seqs) if info["proto"] == "tcp" else None,
+        })
+    return summaries, messages, mismatches
+
+
+def write_csv(path: Path, rows: list[dict]) -> None:
+    if not rows:
+        return
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader()
+        w.writerows(rows)
+
+
+def parse_label(label: str) -> tuple[str, float] | None:
+    if "=" not in label:
+        return None
+    name, _, value = label.partition("=")
+    try:
+        return name.strip(), float(value)
+    except ValueError:
+        return None
+
+
+def style(ax: Any) -> None:
+    ax.grid(True, color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(INK2)
+    ax.tick_params(colors=INK2, labelsize=9)
+
+
+def plot(summaries: list[dict], messages: list[dict], out: Path) -> list[Path]:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    made: list[Path] = []
+    # 1. Sweep graphs: one panel per metric, x = the setting, one line per protocol.
+    groups: dict[str, dict[str, list[tuple[float, dict]]]] = defaultdict(lambda: defaultdict(list))
+    for s in summaries:
+        parsed = parse_label(s["label"] or "")
+        if parsed:
+            groups[parsed[0]][s["proto"]].append((parsed[1], s))
+    metrics = [("loss_pct", "Lost messages (%)"), ("delay_mean_ms", "Mean delay (ms)"),
+               ("jitter_ms", "Jitter (ms)"), ("reordered_pct", "Reordered (%)")]
+    for name, by_proto in groups.items():
+        if max(len({x for x, _ in pts}) for pts in by_proto.values()) < 2:
+            continue
+        fig, axes = plt.subplots(1, len(metrics), figsize=(4 * len(metrics), 3.4), constrained_layout=True)
+        for ax, (key, title) in zip(axes, metrics):
+            for proto in ("udp", "tcp"):
+                pts = sorted(by_proto.get(proto, []), key=lambda p: p[0])
+                xs = [x for x, s in pts if s[key] is not None]
+                ys = [s[key] for x, s in pts if s[key] is not None]
+                if xs:
+                    ax.plot(xs, ys, color=COLORS[proto], linewidth=2, marker="o", markersize=6,
+                            markeredgecolor="white", markeredgewidth=1.5, label=proto.upper())
+                    ax.annotate(proto.upper(), (xs[-1], ys[-1]), xytext=(6, 0), textcoords="offset points",
+                                va="center", fontsize=9, color=INK)
+            ax.set_title(title, fontsize=10, color=INK, loc="left")
+            ax.set_xlabel(name, fontsize=9, color=INK2)
+            style(ax)
+        axes[0].legend(frameon=False, fontsize=9)
+        fig.suptitle(f"UDP vs TCP as {name} increases", fontsize=12, color=INK, x=0.01, ha="left")
+        path = out / f"sweep_{name}.png"
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
+        made.append(path)
+
+    # 2. Per-label delay timeline: delay of each message by seq, UDP and TCP side by side.
+    by_label: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
+    for msg in messages:
+        by_label[msg["label"]][msg["proto"]].append(msg)
+    for label, by_proto in by_label.items():
+        protos = [p for p in ("udp", "tcp") if p in by_proto]
+        fig, axes = plt.subplots(1, len(protos), figsize=(6 * len(protos), 3.4), sharey=True,
+                                 constrained_layout=True, squeeze=False)
+        for ax, proto in zip(axes[0], protos):
+            rows = by_proto[proto]
+            got = [r for r in rows if r["delay_ms"] is not None]
+            lost = [r["seq"] for r in rows if r["delay_ms"] is None]
+            ax.scatter([r["seq"] for r in got], [r["delay_ms"] for r in got], s=12, color=COLORS[proto],
+                       edgecolors="none", label="delivered")
+            if lost:
+                ax.scatter(lost, [0] * len(lost), marker="x", s=20, color=INK, linewidths=1, label=f"lost ({len(lost)})")
+                ax.legend(frameon=False, fontsize=8, loc="upper left")
+            ax.set_title(f"{proto.upper()}  ({label})", fontsize=10, color=INK, loc="left")
+            ax.set_xlabel("message seq", fontsize=9, color=INK2)
+            style(ax)
+        axes[0][0].set_ylabel("one-way delay (ms)", fontsize=9, color=INK2)
+        safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in label) or "unlabelled"
+        path = out / f"delay_{safe}.png"
+        fig.savefig(path, dpi=200)
+        plt.close(fig)
+        made.append(path)
+    return made
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Join client/router/server logs and graph UDP vs TCP")
+    p.add_argument("--client", nargs="+", required=True)
+    p.add_argument("--server", nargs="+", required=True)
+    p.add_argument("--router", nargs="*", default=[], help="router JSONL log(s); optional for baselines")
+    p.add_argument("--out", default="results")
+    p.add_argument("--no-graphs", action="store_true")
+    a = p.parse_args()
+
+    summaries, messages, mismatches = analyse(read_jsonl(a.client), read_jsonl(a.server), read_jsonl(a.router))
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    write_csv(out / "summary.csv", summaries)
+    write_csv(out / "messages.csv", messages)
+    write_csv(out / "mismatches.csv", mismatches)
+
+    cols = ["label", "proto", "sent", "loss_pct", "delay_mean_ms", "jitter_ms", "reordered", "good", "bad", "no_report", "router_dropped", "router_retransmits"]
+    print("  ".join(f"{c:>14}" for c in cols))
+    for s in sorted(summaries, key=lambda s: (s["label"], s["proto"])):
+        print("  ".join(f"{str(s[c]):>14}" for c in cols))
+    print(f"\nthree-way mismatches: {len(mismatches)}" + (f" (see {out / 'mismatches.csv'})" if mismatches else ""))
+    if not a.router:
+        print("note: no router log given, so router columns and router checks are empty")
+    if not a.no_graphs:
+        for path in plot(summaries, messages, out):
+            print(f"graph: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
