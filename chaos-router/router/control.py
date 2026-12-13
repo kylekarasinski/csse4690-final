@@ -139,6 +139,30 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			if self.server.stop_event is not None:
 				self.server.stop_event.set()
 			return {"ok": True, "mode": "pass", "stopping": True}
+		# {"cmd": "corrupt", "mode": "flip"|"flip-bad"|"rewrite", "value": percent,
+		#  "old": text, "new": text}: corrupt that share of matching packets.
+		# value defaults to 100; old/new are only used (and required) by rewrite.
+		if command == "corrupt":
+			old = request.get("old", "")
+			new = request.get("new", "")
+			if not isinstance(old, str) or not isinstance(new, str):
+				raise ValueError("old and new must be text")
+			percent = request.get("value", 100)
+			# bool is a subclass of int, so float(True) would silently succeed; reject it.
+			if isinstance(percent, bool):
+				raise ValueError("corrupt value must be a number")
+			try:
+				percent = float(percent)
+			except (TypeError, ValueError) as exc:
+				raise ValueError("corrupt value must be a number") from exc
+			# Validate the percentage before changing the mode, so a bad
+			# command leaves the previous setup fully in place.
+			if not 0 <= percent <= 100:
+				raise ValueError("corrupt value must be between 0 and 100")
+			state.set_corruption(request.get("mode", "flip"), old.encode("utf-8"), new.encode("utf-8"))
+			state.update_settings({"corrupt": percent / 100})
+			mode, old_bytes, new_bytes = state.corruption()
+			return {"ok": True, "mode": state.mode(), "corruption": {"mode": mode, "old": old_bytes.decode("utf-8"), "new": new_bytes.decode("utf-8")}, "value": percent}
 		# {"cmd": "set", <setting>: <value>, ...}: update several settings at once.
 		if command == "set":
 			# Everything except "cmd" is treated as a setting; state validates the keys/values.

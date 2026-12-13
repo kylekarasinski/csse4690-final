@@ -68,11 +68,12 @@ class RouterLog:
             # Create the log's parent directory up front rather than on first write.
             self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def write(self, packet: Any, action: str, delay_ms: float | None = None, seen: int | None = None) -> None:
+    def write(self, packet: Any, action: str, delay_ms: float | None = None, seen: int | None = None, extra: dict[str, Any] | None = None) -> None:
         """Log one packet event.
 
         action is the verdict ("passed", "dropped", "delayed"); delay_ms and
-        seen are included only when provided.
+        seen are included only when provided. extra adds further fields, such
+        as {"corrupt": "flip"} for a packet the router is about to corrupt.
         """
         # Logging disabled: skip all the work below.
         if self.path is None:
@@ -95,6 +96,8 @@ class RouterLog:
             record["delay_ms"] = round(delay_ms, 3)
         if seen is not None:
             record["seen"] = seen
+        if extra:
+            record.update(extra)
 
         with self._lock:
             # Reopened in append mode on every call: slower than keeping a handle

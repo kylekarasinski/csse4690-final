@@ -7,7 +7,8 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, should_reorder
+from .corrupt import MODES as CORRUPT_MODES
+from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, should_corrupt, should_reorder
 
 # The only valid counter names.
 _COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "corrupted")
@@ -41,6 +42,11 @@ class RouterState:
         self._max_held_packets = max_held_packets
         self._drop_remaining = 0
         self._drop_until = 0.0
+        # Corruption kind and rewrite text. The chance itself is the "corrupt"
+        # setting; these are kept apart because they are text, not numbers.
+        self._corrupt_mode = "flip"
+        self._rewrite_old = b""
+        self._rewrite_new = b""
         # Counter returns 0 for missing keys, so counters need no initialization.
         self._counts: Counter[str] = Counter()
 
@@ -98,6 +104,29 @@ class RouterState:
     def should_reorder(self) -> bool:
         """Decide whether one packet is held back for reordering (see effects.should_reorder)."""
         return should_reorder(self.settings())
+
+    def should_corrupt(self) -> bool:
+        """Decide whether one packet is corrupted (see effects.should_corrupt)."""
+        return should_corrupt(self.settings())
+
+    def set_corruption(self, mode: str, old: bytes = b"", new: bytes = b"") -> None:
+        """Choose the corruption mode, plus the text to swap for "rewrite"."""
+        if mode not in CORRUPT_MODES:
+            raise ValueError(f"corruption mode must be one of: {', '.join(CORRUPT_MODES)}")
+        if mode == "rewrite":
+            if not old:
+                raise ValueError("rewrite needs the text to replace (old)")
+            if len(old) != len(new):
+                raise ValueError("rewrite text must keep the same length (old and new)")
+        with self._lock:
+            self._corrupt_mode = mode
+            self._rewrite_old = old
+            self._rewrite_new = new
+
+    def corruption(self) -> tuple[str, bytes, bytes]:
+        """Return (mode, old, new) for the current corruption setup."""
+        with self._lock:
+            return self._corrupt_mode, self._rewrite_old, self._rewrite_new
 
     def record(self, counter: str) -> int:
         """Increment a named counter and return its new value (used as the "seen" sequence number)."""

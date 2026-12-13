@@ -111,6 +111,45 @@ def _write_tcp(packet: Any, dissection: Any, transport: Any, payload: bytes, che
 	packet.set_payload(updated)
 
 
+def transport_payload(packet: Any) -> bytes | None:
+	"""Return the UDP or TCP payload bytes, or None for any other packet."""
+	try:
+		from scapy.layers.inet import IP, TCP, UDP
+	except ImportError as exc:
+		raise RuntimeError("Payload access requires Scapy; install it with `pip install scapy`") from exc
+	dissection = IP(_raw_payload(packet))
+	for layer in (UDP, TCP):
+		if layer in dissection:
+			return bytes(dissection[layer].payload)
+	return None
+
+
+def replace_payload_same_length(packet: Any, payload: bytes, checksum: str = "fix") -> None:
+	"""Replace a UDP or TCP payload with one of the same length.
+
+	Unlike TCPResizeTracker.edit_packet, this records nothing about the flow,
+	so a TCP retransmission of the same segment goes through unchanged.
+	checksum is "fix" (recompute) or "break" (leave it invalid).
+	"""
+	try:
+		from scapy.layers.inet import IP, TCP, UDP
+	except ImportError as exc:
+		raise RuntimeError("Payload editing requires Scapy; install it with `pip install scapy`") from exc
+	dissection = IP(_raw_payload(packet))
+	if UDP in dissection:
+		original = bytes(dissection[UDP].payload)
+	elif TCP in dissection:
+		original = bytes(dissection[TCP].payload)
+	else:
+		raise ValueError("only UDP and TCP payloads can be replaced")
+	if len(payload) != len(original):
+		raise ValueError("replacement payload must be the same length as the original")
+	if UDP in dissection:
+		edit_udp_payload(packet, payload, checksum)
+	else:
+		_write_tcp(packet, dissection, dissection[TCP], payload, checksum)
+
+
 @dataclass
 class _TcpEdit:
 	original_seq: int

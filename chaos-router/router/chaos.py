@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from .control import ControlServer
+from .corrupt import apply_corruption, plan_corruption
 from .log import RouterLog
 from .packet import TCPResizeTracker, packet_details
 from .reorder import ReorderBuffer, release
@@ -93,6 +94,31 @@ class PacketScheduler:
 			self._state.record("passed")
 
 
+def _plan_corruption(state: RouterState, packet: Any) -> tuple[str, bytes] | None:
+	"""Return (mode, corrupted payload) when this packet will be corrupted, else None."""
+	if not state.should_corrupt():
+		return None
+	mode, old, new = state.corruption()
+	try:
+		corrupted = plan_corruption(packet, mode, int(state.settings()["corrupt_bits"]), old, new)
+	except (ValueError, RuntimeError):
+		# Unparseable packet, or Scapy missing: forward it unchanged.
+		return None
+	return None if corrupted is None else (mode, corrupted)
+
+
+def _apply_corruption(state: RouterState, packet: Any, corruption: tuple[str, bytes] | None) -> None:
+	"""Write a planned corruption into the packet and count it."""
+	if corruption is None:
+		return
+	try:
+		apply_corruption(packet, *corruption)
+	except (ValueError, RuntimeError):
+		# The packet cannot be rewritten (e.g. a fragmented UDP datagram): forward it unchanged.
+		return
+	state.record("corrupted")
+
+
 def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog, tcp_tracker: TCPResizeTracker | None = None, reorder_buffer: ReorderBuffer | None = None):
 	"""Build the per-packet NFQUEUE callback, closed over shared state, scheduler, and log.
 
@@ -136,20 +162,28 @@ def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: Ro
 			packet.drop()
 			state.record("dropped")
 			return
+		# Corruption is planned now but applied only after this packet's log
+		# line is written: the log reads each message's run/seq from the
+		# payload, and a flipped bit could make them unreadable.
+		corruption = _plan_corruption(state, packet) if matches else None
+		extra = {"corrupt": corruption[0]} if corruption else None
 		if matches and reorder_buffer is not None and state.should_reorder():
 			settings = state.settings()
 			# hold() returns False when the buffer is full; the packet then continues normally.
 			if reorder_buffer.hold(packet, seen, int(settings["reorder_gap"]), settings["reorder_timeout_ms"] / 1000):
 				state.record("reordered")
-				router_log.write(packet, "reordered", seen=seen)
+				router_log.write(packet, "reordered", seen=seen, extra=extra)
+				_apply_corruption(state, packet, corruption)
 				return
 		if delay_seconds > 0:
 			# Verdict is deferred: the scheduler accepts the packet later.
 			state.record("delayed")
-			router_log.write(packet, "delayed", delay_seconds * 1000, seen)
+			router_log.write(packet, "delayed", delay_seconds * 1000, seen, extra=extra)
+			_apply_corruption(state, packet, corruption)
 			scheduler.schedule(packet, delay_seconds, seen)
 		else:
-			router_log.write(packet, "passed", seen=seen)
+			router_log.write(packet, "passed", seen=seen, extra=extra)
+			_apply_corruption(state, packet, corruption)
 			packet.accept()
 			state.record("passed")
 		# This packet went past any held-back ones, so count them down and

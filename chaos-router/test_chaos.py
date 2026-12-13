@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import random
 import signal
 import socket
 import sys
@@ -17,6 +18,7 @@ from apps.server import ChaosTestServer
 from router.chaos import PacketScheduler, make_callback, run
 from router.control import ControlServer
 from router.log import RouterLog
+from router.corrupt import apply_corruption, flip_bits, plan_corruption, rewrite_bytes
 from router.reorder import ReorderBuffer
 from router.state import RouterState
 
@@ -54,6 +56,19 @@ class FakePacket:
 
 	def set_payload(self, payload: bytes) -> None:
 		self.payload = payload
+
+
+class RawBytesPacket:
+	"""Minimal packet wrapping raw IP bytes, for tests that inspect the rewritten bytes."""
+
+	def __init__(self, data: bytes) -> None:
+		self.data = data
+
+	def get_payload(self) -> bytes:
+		return self.data
+
+	def set_payload(self, data: bytes) -> None:
+		self.data = bytes(data)
 
 
 class OrderedFakePacket(FakePacket):
@@ -394,6 +409,104 @@ class ChaosRouterTests(unittest.TestCase):
 		self.assertEqual(replies[1]["released"], 1)
 		self.assertTrue(packet.accepted)
 		self.assertEqual(state.settings()["reorder"], 0)
+
+	def test_flip_bits_changes_exactly_the_requested_bits(self) -> None:
+		original = b"router test"
+		for count in (1, 3, 8):
+			with self.subTest(count=count):
+				flipped = flip_bits(original, count, random.Random(7))
+				changed = sum(bin(a ^ b).count("1") for a, b in zip(original, flipped))
+				self.assertEqual(len(flipped), len(original))
+				self.assertEqual(changed, count)
+		# Asking for more bits than exist flips every bit.
+		self.assertEqual(flip_bits(b"\x00", 50, random.Random(7)), b"\xff")
+
+	def test_rewrite_bytes_and_corruption_validation(self) -> None:
+		self.assertEqual(rewrite_bytes(b"a router, a router", b"router", b"ROUTER"), b"a ROUTER, a ROUTER")
+		state = RouterState()
+		for mode, old, new in (("scramble", b"", b""), ("rewrite", b"", b""), ("rewrite", b"abc", b"abcd")):
+			with self.subTest(mode=mode, old=old, new=new), self.assertRaises(ValueError):
+				state.set_corruption(mode, old, new)
+		# A failed command leaves the previous mode in place.
+		self.assertEqual(state.corruption(), ("flip", b"", b""))
+		for bad in ({"corrupt": 2}, {"corrupt_bits": 0}):
+			with self.subTest(bad=bad), self.assertRaises(ValueError):
+				state.update_settings(bad)
+
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for packet rewrite tests")
+	def test_flip_keeps_valid_checksum_and_flip_bad_breaks_it(self) -> None:
+		from scapy.layers.inet import IP, TCP, UDP
+
+		def checksum_valid(raw: bytes, layer) -> bool:
+			# Rebuild the packet with the checksum cleared, so Scapy recomputes
+			# it, and compare with the checksum actually on the packet.
+			packet = IP(raw)
+			sent = packet[layer].chksum
+			del packet[layer].chksum
+			return IP(bytes(packet))[layer].chksum == sent
+
+		original_payload = b"router test payload"
+		for layer, header in ((UDP, UDP(sport=41000, dport=5000)), (TCP, TCP(sport=41000, dport=5000, flags="PA", seq=1000))):
+			for mode, expect_valid in (("flip", True), ("flip-bad", False)):
+				with self.subTest(layer=layer.__name__, mode=mode):
+					packet = RawBytesPacket(bytes(IP(src="10.0.1.2", dst="10.0.2.2") / header / original_payload))
+					planned = plan_corruption(packet, mode, bits=2)
+					apply_corruption(packet, mode, planned)
+					self.assertEqual(bytes(IP(packet.data)[layer].payload), planned)
+					self.assertNotEqual(planned, original_payload)
+					self.assertEqual(checksum_valid(packet.data, layer), expect_valid)
+
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for packet rewrite tests")
+	def test_corrupt_callback_logs_readable_seq_then_corrupts(self) -> None:
+		from scapy.layers.inet import IP, UDP
+
+		state = RouterState()
+		state.set_corruption("rewrite", b'"seq": 7', b'"seq": 8')
+		state.update_settings({"corrupt": 1})
+		packet = FakePacket()
+		packet.payload = bytes(IP(src="10.0.1.2", dst="10.0.2.2") / UDP(sport=41000, dport=5000) / b'{"run": "r1", "seq": 7}')
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / "router.jsonl"
+			callback = make_callback(state, FakeScheduler(), RouterLog(str(path)))
+			callback(packet)
+			record = json.loads(path.read_text(encoding="utf-8").strip())
+
+		# The log line was written before the change, so it holds the original seq.
+		self.assertEqual(record["seqs"], [7])
+		self.assertEqual(record["corrupt"], "rewrite")
+		self.assertEqual(bytes(IP(packet.payload)[UDP].payload), b'{"run": "r1", "seq": 8}')
+		self.assertTrue(packet.accepted)
+		self.assertEqual(state.stats()["corrupted"], 1)
+
+	def test_corrupt_control_command_sets_mode_and_rejects_bad_input(self) -> None:
+		state = RouterState()
+		server = ControlServer(("127.0.0.1", 0), state, RouterLog(None))
+		thread = threading.Thread(target=server.serve_forever)
+		thread.start()
+		try:
+			with socket.create_connection(server.server_address) as connection:
+				stream = connection.makefile("rwb")
+				replies = []
+				for request in (
+					{"cmd": "corrupt", "mode": "flip-bad", "value": 25},
+					{"cmd": "corrupt", "mode": "rewrite", "old": "abc", "new": "abcd"},
+					{"cmd": "corrupt", "mode": "flip", "value": 150},
+				):
+					stream.write((json.dumps(request) + "\n").encode())
+					stream.flush()
+					replies.append(json.loads(stream.readline()))
+		finally:
+			server.shutdown()
+			server.server_close()
+			thread.join()
+
+		self.assertEqual(replies[0]["mode"], "corrupt")
+		self.assertEqual(replies[0]["corruption"]["mode"], "flip-bad")
+		self.assertFalse(replies[1]["ok"])
+		self.assertFalse(replies[2]["ok"])
+		# The rejected commands left the first setup unchanged.
+		self.assertEqual(state.corruption()[0], "flip-bad")
+		self.assertEqual(state.settings()["corrupt"], 0.25)
 
 	def test_scheduler_releases_retained_packets_on_shutdown(self) -> None:
 		state = RouterState()
