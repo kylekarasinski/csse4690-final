@@ -119,10 +119,13 @@ def _apply_corruption(state: RouterState, packet: Any, corruption: tuple[str, by
 	state.record("corrupted")
 
 
-def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog, tcp_tracker: TCPResizeTracker | None = None, reorder_buffer: ReorderBuffer | None = None):
+def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog, tcp_tracker: TCPResizeTracker | None = None, reorder_buffer: ReorderBuffer | None = None, stall_buffer: ReorderBuffer | None = None):
 	"""Build the per-packet NFQUEUE callback, closed over shared state, scheduler, and log.
 
-	reorder_buffer is optional: without one, the reorder effect is off.
+	reorder_buffer and stall_buffer are optional: without one, that effect is off.
+	The stall buffer is a second ReorderBuffer used only for its deadlines:
+	every stalled packet shares the stall's end time, so they are released
+	together, in arrival order, by ReorderBuffer.expired().
 	"""
 	def handle(packet: Any) -> None:
 		# "seen" returns this packet's sequence number among all packets seen.
@@ -154,6 +157,14 @@ def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: Ro
 			state.record("dropped")
 			router_log.write(packet, "dropped", seen=seen)
 			return
+		# During a stall, every matching packet is held and no other effect applies.
+		stall_deadline = state.stall_deadline() if matches and stall_buffer is not None else None
+		if stall_deadline is not None:
+			# gap is unused here: stalled packets are released only by their deadline.
+			if stall_buffer.hold(packet, seen, gap=1, timeout_seconds=max(0.0, stall_deadline - time.monotonic())):
+				state.record("stalled")
+				router_log.write(packet, "stalled", seen=seen)
+				return
 		# decide() returns None => drop, a positive float => delay (seconds), 0 => pass.
 		delay_seconds = state.decide() if matches else 0
 		if delay_seconds is None:
@@ -220,6 +231,7 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 	queue = NetfilterQueue()
 	scheduler = PacketScheduler(state, router_log)
 	reorder_buffer = ReorderBuffer(max_held_packets)
+	stall_buffer = ReorderBuffer(max_held_packets)
 	# Set by the signal handler to tell the main loop to exit.
 	stopping = threading.Event()
 	control_server: ControlServer | None = None
@@ -240,10 +252,10 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 	signal.signal(signal.SIGUSR1, lambda _signum, _frame: print_stats(state))
 
 	try:
-		queue.bind(queue_num, make_callback(state, scheduler, router_log, tcp_tracker, reorder_buffer), max_len=queue_maxlen)
+		queue.bind(queue_num, make_callback(state, scheduler, router_log, tcp_tracker, reorder_buffer, stall_buffer), max_len=queue_maxlen)
 		bound = True
 		# Control server runs in a daemon thread so it can't block process exit.
-		control_server = ControlServer((control_host, control_port), state, router_log, stopping, checksum_mode, tcp_tracker, resize_enabled, reorder_buffer)
+		control_server = ControlServer((control_host, control_port), state, router_log, stopping, checksum_mode, tcp_tracker, resize_enabled, reorder_buffer, stall_buffer)
 		control_thread = threading.Thread(target=control_server.serve_forever, name="control-server", daemon=True)
 		control_thread.start()
 
@@ -256,6 +268,8 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 			queue.run(block=False)
 			# Release held-back packets whose timeout passed (e.g. traffic stopped).
 			release(reorder_buffer.expired(), state, router_log)
+			# Release stalled packets once the stall has ended.
+			release(stall_buffer.expired(), state, router_log)
 			stopping.wait(0.01)
 	finally:
 		# Cleanup order: stop control, flush delayed and intercepted packets,
@@ -266,6 +280,7 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 			control_thread.join()
 		scheduler.close()
 		release(reorder_buffer.take_all(), state, router_log)
+		release(stall_buffer.take_all(), state, router_log)
 		for _packet_id, held in state.take_all_held():
 			try:
 				if tcp_tracker is not None:

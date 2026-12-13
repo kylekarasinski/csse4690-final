@@ -11,7 +11,7 @@ from .corrupt import MODES as CORRUPT_MODES
 from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, should_corrupt, should_reorder
 
 # The only valid counter names.
-_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "corrupted")
+_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "stalled", "corrupted")
 DEFAULT_MAX_HELD_PACKETS = 256
 
 
@@ -47,6 +47,8 @@ class RouterState:
         self._corrupt_mode = "flip"
         self._rewrite_old = b""
         self._rewrite_new = b""
+        # time.monotonic() value when the current stall ends; 0 means no stall.
+        self._stall_until = 0.0
         # Counter returns 0 for missing keys, so counters need no initialization.
         self._counts: Counter[str] = Counter()
 
@@ -147,6 +149,8 @@ class RouterState:
         with self._lock:
             if self._intercept:
                 return "intercept"
+            if self._stall_until > time.monotonic():
+                return "stall"
             if self._drop_remaining > 0 or self._drop_until > time.monotonic():
                 return "drop"
         settings = self.settings()
@@ -195,6 +199,26 @@ class RouterState:
         with self._lock:
             self._drop_remaining = count or 0
             self._drop_until = time.monotonic() + seconds if seconds is not None else 0.0
+
+    def start_stall(self, seconds: float) -> float:
+        """Hold every matching packet for the next `seconds`; return when the stall ends (monotonic)."""
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("stall duration must be finite and positive")
+        with self._lock:
+            self._stall_until = time.monotonic() + seconds
+            return self._stall_until
+
+    def stall_deadline(self) -> float | None:
+        """Return when the current stall ends (monotonic), or None when no stall is active."""
+        with self._lock:
+            if self._stall_until > time.monotonic():
+                return self._stall_until
+            return None
+
+    def clear_stall(self) -> None:
+        """End any stall early. Packets already held are released by the caller."""
+        with self._lock:
+            self._stall_until = 0.0
 
     def clear_drop(self) -> None:
         with self._lock:

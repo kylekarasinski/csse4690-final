@@ -7,6 +7,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
@@ -19,7 +20,7 @@ from router.chaos import PacketScheduler, make_callback, run
 from router.control import ControlServer
 from router.log import RouterLog
 from router.corrupt import apply_corruption, flip_bits, plan_corruption, rewrite_bytes
-from router.reorder import ReorderBuffer
+from router.reorder import ReorderBuffer, release
 from router.state import RouterState
 
 
@@ -507,6 +508,71 @@ class ChaosRouterTests(unittest.TestCase):
 		# The rejected commands left the first setup unchanged.
 		self.assertEqual(state.corruption()[0], "flip-bad")
 		self.assertEqual(state.settings()["corrupt"], 0.25)
+
+	def test_stall_holds_matching_packets_then_releases_in_order(self) -> None:
+		state = RouterState()
+		state.update_settings({"loss": 1})
+		state.start_stall(60)
+		stall_buffer = ReorderBuffer()
+		accepted_order: list = []
+		packets = [OrderedFakePacket(name, accepted_order) for name in ("p1", "p2", "p3")]
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / "router.jsonl"
+			router_log = RouterLog(str(path))
+			callback = make_callback(state, FakeScheduler(), router_log, stall_buffer=stall_buffer)
+			for packet in packets:
+				callback(packet)
+			# Nothing passes during the stall, and loss=1 is not applied to stalled packets.
+			self.assertEqual(accepted_order, [])
+			self.assertEqual(state.stats()["stalled"], 3)
+			self.assertEqual(state.stats()["dropped"], 0)
+			self.assertEqual(state.mode(), "stall")
+			release(stall_buffer.take_all(), state, router_log)
+			records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+		self.assertEqual(accepted_order, ["p1", "p2", "p3"])
+		self.assertEqual([record["action"] for record in records[:3]], ["stalled"] * 3)
+		self.assertTrue(all(record["delay_ms"] is not None for record in records[3:]))
+
+	def test_stall_window_ends_by_itself_and_rejects_bad_durations(self) -> None:
+		state = RouterState()
+		deadline = state.start_stall(0.01)
+		self.assertEqual(state.stall_deadline(), deadline)
+		time.sleep(0.02)
+		self.assertIsNone(state.stall_deadline())
+		self.assertEqual(state.mode(), "pass")
+		for bad in (0, -1, float("nan"), float("inf"), True):
+			with self.subTest(bad=bad), self.assertRaises(ValueError):
+				state.start_stall(bad)
+
+	def test_stall_control_command_and_pass_releases_stalled(self) -> None:
+		state = RouterState()
+		stall_buffer = ReorderBuffer()
+		packet = FakePacket()
+		server = ControlServer(("127.0.0.1", 0), state, RouterLog(None), stall_buffer=stall_buffer)
+		thread = threading.Thread(target=server.serve_forever)
+		thread.start()
+		try:
+			with socket.create_connection(server.server_address) as connection:
+				stream = connection.makefile("rwb")
+				replies = []
+				for request in ({"cmd": "stall", "value": 30}, {"cmd": "stall", "value": "soon"}, {"cmd": "pass"}):
+					if request["cmd"] == "pass":
+						# Simulate a packet that arrived during the stall.
+						stall_buffer.hold(packet, seen=1, gap=1, timeout_seconds=30)
+					stream.write((json.dumps(request) + "\n").encode())
+					stream.flush()
+					replies.append(json.loads(stream.readline()))
+		finally:
+			server.shutdown()
+			server.server_close()
+			thread.join()
+
+		self.assertEqual(replies[0]["mode"], "stall")
+		self.assertFalse(replies[1]["ok"])
+		self.assertEqual(replies[2]["released"], 1)
+		self.assertTrue(packet.accepted)
+		self.assertIsNone(state.stall_deadline())
 
 	def test_scheduler_releases_retained_packets_on_shutdown(self) -> None:
 		state = RouterState()
