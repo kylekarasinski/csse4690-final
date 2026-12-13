@@ -274,7 +274,10 @@ class ChaosRouterTests(unittest.TestCase):
 				return probe.getsockname()[1]
 
 		udp_port, tcp_port, report_port = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_STREAM), free_port(socket.SOCK_STREAM)
-		server = Server(None)
+		log_dir = tempfile.TemporaryDirectory()
+		self.addCleanup(log_dir.cleanup)
+		server_log = Path(log_dir.name) / "server.jsonl"
+		server = Server(str(server_log))
 		with contextlib.redirect_stdout(io.StringIO()):
 			for target, port in ((server.udp_loop, udp_port), (server.tcp_loop, tcp_port), (server.report_loop, report_port)):
 				threading.Thread(target=target, args=("127.0.0.1", port), daemon=True).start()
@@ -295,8 +298,23 @@ class ChaosRouterTests(unittest.TestCase):
 					client = Client(args)
 					client.run_test()
 					self.assertEqual(client.verdicts, {0: "GOOD", 1: "GOOD", 2: "GOOD"})
-					self.assertEqual(client.summary["received_good"], 3)
-					self.assertEqual(client.summary["missing"], 0)
+
+					# Server log: one "recv" record per message, keyed by "run", with
+					# a "verdict" and a "recv_at" timestamp.
+					records = [json.loads(line) for line in server_log.read_text(encoding="utf-8").splitlines()]
+					received = [r for r in records if r.get("event") == "recv" and r.get("run") == client.run]
+					self.assertEqual(sorted(r["seq"] for r in received), [0, 1, 2])
+					for record in received:
+						self.assertEqual(record["verdict"], "GOOD")
+						self.assertIsInstance(record["recv_at"], float)
+
+					# End-of-run summary from the server.
+					summary = client.summary
+					self.assertEqual(summary["run"], client.run)
+					self.assertEqual(summary["received_good"], 3)
+					self.assertEqual(summary["missing"], 0)
+					self.assertEqual(summary["loss_pct"], 0.0)
+					self.assertIsInstance(summary["jitter_ms"], float)
 
 	def test_jitter_is_included_in_delay_decision(self) -> None:
 		state = RouterState()

@@ -249,7 +249,22 @@ fi
 for protocol in udp tcp; do
 	result="$(ip netns exec "${CLIENT_NS}" "${PYTHON}" "${ROUTER_DIR}/apps/client.py" --proto "${protocol}" --server 10.0.2.2 --report-server 10.0.9.3 --count 3 --rate 20 --timeout 2 --label namespace-test --log "${APP_LOG_DIR}/client.jsonl" --quiet)"
 	printf '%s\n' "${protocol} app report: ${result}"
-	"${PYTHON}" -c 'import json,sys; result=json.loads(sys.argv[1]); assert result["client"] == {"GOOD": 3, "BAD": 0, "NO REPORT": 0}, result; assert result["server"]["missing"] == 0, result' "${result}"
+	"${PYTHON}" - "${result}" "${APP_LOG_DIR}/server.jsonl" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(sys.argv[1])
+run, summary = result["run"], result["server"]
+assert result["client"] == {"GOOD": 3, "BAD": 0, "NO REPORT": 0}, result
+assert summary["run"] == run and summary["received_good"] == 3, summary
+assert summary["missing"] == 0 and summary["loss_pct"] == 0.0, summary
+assert isinstance(summary["jitter_ms"], float), summary
+records = [json.loads(line) for line in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines() if line]
+received = [r for r in records if r.get("event") == "recv" and r.get("run") == run]
+assert sorted(r["seq"] for r in received) == [0, 1, 2], received
+assert all(r["verdict"] == "GOOD" and isinstance(r["recv_at"], float) for r in received), received
+PY
 done
 
 # Switch the running router to 100% loss through its control socket. This runs
