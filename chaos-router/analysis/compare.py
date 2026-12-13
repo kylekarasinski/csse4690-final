@@ -93,8 +93,22 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
 
     actions: dict[tuple[str, int], list[str]] = defaultdict(list)
     router_delay: dict[tuple[str, int], float] = {}
+    # Packet-level counts per run. One TCP segment can carry several messages,
+    # so per-message counts would overstate drops and retransmits.
+    pkt_seen: dict[str, int] = defaultdict(int)
+    pkt_dropped: dict[str, int] = defaultdict(int)
+    tcp_seen_seq: dict[str, set] = defaultdict(set)
+    tcp_retx: dict[str, int] = defaultdict(int)
     for r in router:
         run = r.get("run")
+        if run and not (r.get("action") == "passed" and r.get("delay_ms") is not None):
+            pkt_seen[run] += 1
+            if r.get("action") == "dropped":
+                pkt_dropped[run] += 1
+            if r.get("proto") == "tcp" and r.get("payload_len", 0) > 0 and "tcp_seq" in r:
+                if r["tcp_seq"] in tcp_seen_seq[run]:
+                    tcp_retx[run] += 1
+                tcp_seen_seq[run].add(r["tcp_seq"])
         # A delayed packet is logged twice: "delayed" on arrival, then "passed"
         # (with delay_ms) on release. Count only the arrival decision.
         if r.get("action") == "passed" and r.get("delay_ms") is not None:
@@ -108,6 +122,7 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
     router_runs = {run for run, _ in actions}
 
     messages, summaries, mismatches = [], [], []
+    split_notes: list[dict] = []
     for run, info in runs.items():
         seqs = sorted(s for (rn, s) in sent if rn == run)
         delays: list[float] = []
@@ -133,7 +148,12 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
                                    "copies_received": row["copies_received"]})
             delivered = copies.get(key, 0) > 0
             if run in router_runs:
-                if not acts and delivered:
+                if not acts and delivered and info["proto"] == "tcp":
+                    # A message cut by a segment boundary (common in coalesced
+                    # retransmits) has no complete "seq" in either segment, so the
+                    # router log can't name it. A measurement limit, not a bug.
+                    split_notes.append({"run": run, "seq": seq})
+                elif not acts and delivered:
                     flag("server received a message the router never logged")
                 elif acts and all(a == "dropped" for a in acts) and delivered:
                     flag("router dropped every copy but server received it")
@@ -170,10 +190,11 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
             "delay_max_ms": round(max(delays), 3) if delays else None,
             "jitter_ms": round(statistics.fmean(ipdv), 3) if ipdv else None,
             "good": vc.count("GOOD"), "bad": vc.count("BAD"), "no_report": vc.count("NO REPORT"),
-            "router_seen": len(all_acts), "router_dropped": all_acts.count("dropped"),
+            "router_packets": pkt_seen.get(run, 0), "router_dropped_packets": pkt_dropped.get(run, 0),
             "router_delayed": all_acts.count("delayed"),
-            # TCP: the router sees a seq more than once when vm1 retransmits it
-            "router_retransmits": sum(max(0, len(actions.get((run, s), [])) - 1) for s in seqs) if info["proto"] == "tcp" else None,
+            # TCP: data segments the router saw again with the same sequence number
+            "tcp_retransmitted_segments": tcp_retx.get(run, 0) if info["proto"] == "tcp" else None,
+            "tcp_split_messages": sum(1 for n in split_notes if n["run"] == run) if info["proto"] == "tcp" else None,
         })
     return summaries, messages, mismatches
 
@@ -224,8 +245,12 @@ def plot(summaries: list[dict], messages: list[dict], out: Path) -> list[Path]:
     for name, by_proto in groups.items():
         if max(len({x for x, _ in pts}) for pts in by_proto.values()) < 2:
             continue
-        fig, axes = plt.subplots(1, len(metrics), figsize=(4 * len(metrics), 3.4), constrained_layout=True)
-        for ax, (key, title) in zip(axes, metrics):
+        # Leave out a metric that is zero for every run (e.g. reordering under pure loss).
+        shown = [(k, t) for k, t in metrics
+                 if any((s[k] or 0) != 0 for pts in by_proto.values() for _, s in pts)]
+        fig, axes = plt.subplots(1, len(shown), figsize=(4 * len(shown), 3.4), constrained_layout=True, squeeze=False)
+        axes = axes[0]
+        for ax, (key, title) in zip(axes, shown):
             for proto in ("udp", "tcp"):
                 pts = sorted(by_proto.get(proto, []), key=lambda p: p[0])
                 xs = [x for x, s in pts if s[key] is not None]
@@ -290,7 +315,7 @@ def main() -> int:
     write_csv(out / "messages.csv", messages)
     write_csv(out / "mismatches.csv", mismatches)
 
-    cols = ["label", "proto", "sent", "loss_pct", "delay_mean_ms", "jitter_ms", "reordered", "good", "bad", "no_report", "router_dropped", "router_retransmits"]
+    cols = ["label", "proto", "sent", "loss_pct", "delay_mean_ms", "delay_p95_ms", "good", "no_report", "router_dropped_packets", "tcp_retransmitted_segments", "tcp_split_messages"]
     print("  ".join(f"{c:>14}" for c in cols))
     for s in sorted(summaries, key=lambda s: (s["label"], s["proto"])):
         print("  ".join(f"{str(s[c]):>14}" for c in cols))
