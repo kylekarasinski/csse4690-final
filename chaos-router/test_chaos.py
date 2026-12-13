@@ -12,8 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from apps.client import run_client
-from apps.server import ChaosTestServer
+from apps.client import Client
+from apps.server import Server
 from router.chaos import PacketScheduler, make_callback, run
 from router.control import ControlServer
 from router.log import RouterLog
@@ -268,17 +268,35 @@ class ChaosRouterTests(unittest.TestCase):
 		self.assertEqual(state.stats()["passed"], 1)
 
 	def test_udp_and_tcp_apps_report_hashed_messages(self) -> None:
-		server = ChaosTestServer(data_host="127.0.0.1", data_port=0, report_host="127.0.0.1", report_port=0)
-		server.start()
-		try:
-			target = ("127.0.0.1", server.data_port)
-			report = ("127.0.0.1", server.report_port)
+		def free_port(kind: int) -> int:
+			with socket.socket(socket.AF_INET, kind) as probe:
+				probe.bind(("127.0.0.1", 0))
+				return probe.getsockname()[1]
+
+		udp_port, tcp_port, report_port = free_port(socket.SOCK_DGRAM), free_port(socket.SOCK_STREAM), free_port(socket.SOCK_STREAM)
+		server = Server(None)
+		with contextlib.redirect_stdout(io.StringIO()):
+			for target, port in ((server.udp_loop, udp_port), (server.tcp_loop, tcp_port), (server.report_loop, report_port)):
+				threading.Thread(target=target, args=("127.0.0.1", port), daemon=True).start()
+			# Wait for the report listener before starting clients.
+			for _ in range(50):
+				try:
+					socket.create_connection(("127.0.0.1", report_port), timeout=0.1).close()
+					break
+				except OSError:
+					threading.Event().wait(0.05)
 			for protocol in ("udp", "tcp"):
 				with self.subTest(protocol=protocol):
-					result = run_client(protocol, target, report, count=3, rate=0, settle=0.1)
-					self.assertEqual((result["good"], result["bad"], result["missing"]), (3, 0, 0))
-		finally:
-			server.close()
+					args = SimpleNamespace(
+						proto=protocol, server="127.0.0.1", udp_port=udp_port, tcp_port=tcp_port,
+						report_server="127.0.0.1", report_port=report_port, count=3, rate=100,
+						timeout=2.0, body_size=8, label="test", log=None, quiet=True,
+					)
+					client = Client(args)
+					client.run_test()
+					self.assertEqual(client.verdicts, {0: "GOOD", 1: "GOOD", 2: "GOOD"})
+					self.assertEqual(client.summary["received_good"], 3)
+					self.assertEqual(client.summary["missing"], 0)
 
 	def test_jitter_is_included_in_delay_decision(self) -> None:
 		state = RouterState()
