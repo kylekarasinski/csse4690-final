@@ -1,0 +1,4 @@
+{"status": "running", "queue": 0, "maxlen": 4096, "control": "127.0.0.1:9003", "log": "/home/jorgenep/csse4690-final/chaos-router/results/20261213-171416-corrupt/router.jsonl"}
+
+Stopping NFQUEUE router...
+{"corrupted": 19, "delayed": 0, "dropped": 0, "passed": 208, "reordered": 0, "seen": 208, "stalled": 0}
