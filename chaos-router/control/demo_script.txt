@@ -1,0 +1,84 @@
+# Chaos Router live demo, run from the control machine (plan section 11, steps 1-8).
+#
+# Before starting:
+#   router:  start chaos.py fresh, so the first intercepted packet is #1 (step 4)
+#              sudo .venv/bin/python chaos.py --control-host 10.0.9.1 --log logs/router.jsonl
+#   vm2:     python apps/server.py --report-host 10.0.9.3 --log logs/server.jsonl
+#   vm1:     a steady UDP stream (UDP data goes to port 5000):
+#              python apps/client.py --proto udp --server 10.0.2.2 --report-server 10.0.9.3 \
+#                  --count 100000 --rate 5 --label demo --log logs/client.jsonl
+#            and, from step 5, a steady TCP stream (TCP data goes to port 5001):
+#              python apps/client.py --proto tcp --server 10.0.2.2 --report-server 10.0.9.3 \
+#                  --count 100000 --rate 5 --label demo --log logs/client.jsonl
+#
+# Run it:
+#   python control/control_cli.py --host 10.0.9.1 --script control/demo_script.txt --keep-going
+# Live stats in a second terminal:
+#   python control/control_cli.py --host 10.0.9.1 --watch
+# `pause` waits for Enter: point at vm1's report, vm2's log and the router log.
+# --keep-going means a wrong packet id in step 4 is reported but does not end the demo.
+
+echo === 1. Pass mode: traffic flows untouched ===
+ping
+pass
+stats
+pause vm1 prints GOOD for every UDP message.
+
+echo === 2. UDP: drop the next 5 packets ===
+filter proto=udp port=5000
+drop 5
+pause Five sequence numbers are missing: vm1 prints NO REPORT for them. No retransmit.
+
+echo === 3. UDP: delay, then jitter ===
+delay 2000
+pause Every message arrives 2 s late; vm1's reports lag behind its sends.
+jitter 500
+pause Delays now vary by 0-500 ms, so later messages overtake earlier ones.
+pass
+
+echo === 4. UDP: intercept, inspect, edit, release ===
+filter proto=udp port=5000
+intercept
+sleep 2
+list
+pause Held packets have not reached vm2. If #1 is not listed, run show/edit/release <id> in a second CLI shell.
+show 1
+edit 1 EDITED BY ROUTER
+release 1
+pause vm2 logs BAD (unparseable). vm1 prints a BAD with no seq, then NO REPORT for the edited seq.
+release all
+pass
+
+echo === 5. TCP: drop 3, the stream still completes (start the TCP client now) ===
+filter proto=tcp port=5001
+drop 3
+pause vm1 still prints GOOD for every TCP message: TCP retransmitted the 3 drops (see tcpdump).
+
+echo === 6. TCP: intercept, wait, release ===
+intercept
+sleep 3
+list
+release all
+pause The TCP stream stalled while packets were held, then recovered with no loss.
+pass
+
+echo === 7. Corruption: flip (checksum fixed) vs flip-bad (checksum broken) ===
+filter proto=udp port=5000
+corrupt flip 20
+pause UDP flip: the OS accepts the packet, so vm2's app sees wrong data and reports BAD.
+corrupt flip-bad 20
+pause UDP flip-bad: vm2's OS discards the packet, so vm1 prints NO REPORT. Lost silently.
+pass
+filter proto=tcp port=5001
+corrupt flip 20
+pause TCP flip: the checksum is valid, so TCP delivers the wrong data and vm2 reports BAD.
+corrupt flip-bad 20
+pause TCP flip-bad: the OS discards the packet and TCP retransmits, so everything stays GOOD.
+pass
+
+echo === 8. Summary: UDP loses silently, TCP recovers ===
+filter clear
+stats
+echo Router counters above. UDP showed gaps and NO REPORTs; TCP retransmitted and stayed GOOD.
+echo A checksum catches random damage, not a deliberate edit with a fixed checksum.
+echo Afterwards: python analysis/compare.py --client logs/client.jsonl --server logs/server.jsonl --router logs/router.jsonl --out results/demo

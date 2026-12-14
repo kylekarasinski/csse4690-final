@@ -1,0 +1,5 @@
+run,proto,label,sent,received_intact,loss_pct,bad_copies,duplicates,reordered,reordered_pct,delay_mean_ms,delay_p50_ms,delay_p95_ms,delay_max_ms,jitter_ms,good,bad,no_report,router_packets,router_dropped_packets,router_delayed,tcp_retransmitted_segments,tcp_split_messages
+udp-171417-3021,udp,corrupt=0,50,50,0.0,0,0,0,0.0,0.741,0.669,1.164,1.689,0.261,50,0,0,50,0,0,,
+tcp-171420-47a4,tcp,corrupt=0,50,50,0.0,0,0,0,0.0,0.899,0.837,1.445,2.108,0.262,50,0,0,50,0,0,0,0
+udp-171422-e0dd,udp,corrupt=20,50,43,14.0,7,0,0,0.0,0.626,0.551,0.887,1.336,0.196,43,7,0,50,0,0,,
+tcp-171425-5b5f,tcp,corrupt=20,50,38,24.0,12,0,0,0.0,0.816,0.785,1.057,1.706,0.249,38,11,1,50,0,0,0,0

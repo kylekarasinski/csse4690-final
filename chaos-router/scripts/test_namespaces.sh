@@ -28,6 +28,7 @@ SERVER_MGMT_VETH="sm${PID}"
 QUEUE_LOG=""
 ROUTER_OUTPUT=""
 APP_OUTPUT=""
+APP_LOG_DIR=""
 ROUTER_PID=""
 APP_PID=""
 # "Created" flags let cleanup() undo only the setup steps that actually ran,
@@ -91,6 +92,9 @@ cleanup() {
 	if [[ -n "${APP_OUTPUT}" ]]; then
 		rm -f -- "${APP_OUTPUT}"
 	fi
+	if [[ -n "${APP_LOG_DIR}" ]]; then
+		rm -rf -- "${APP_LOG_DIR}"
+	fi
 }
 
 # EXIT covers normal and error exits. INT/TERM convert signals into exits with
@@ -133,6 +137,7 @@ fi
 QUEUE_LOG="$(mktemp /tmp/chaos-router-test-log.XXXXXX)"
 ROUTER_OUTPUT="$(mktemp /tmp/chaos-router-test-output.XXXXXX)"
 APP_OUTPUT="$(mktemp /tmp/chaos-router-app-output.XXXXXX)"
+APP_LOG_DIR="$(mktemp -d /tmp/chaos-router-app-logs.XXXXXX)"
 
 # Create the three namespaces, setting each flag right after so cleanup() tracks it.
 ip netns add "${CLIENT_NS}"
@@ -223,10 +228,10 @@ fi
 
 # Verify the test apps over the routed data path; reports use a direct
 # client/server management link and bypass NFQUEUE.
-ip netns exec "${SERVER_NS}" env PYTHONPATH="${ROUTER_DIR}" "${PYTHON}" -m apps.server --data-host 10.0.2.2 --report-host 10.0.9.3 >"${APP_OUTPUT}" 2>&1 &
+ip netns exec "${SERVER_NS}" "${PYTHON}" "${ROUTER_DIR}/apps/server.py" --host 10.0.2.2 --report-host 10.0.9.3 --log "${APP_LOG_DIR}/server.jsonl" >"${APP_OUTPUT}" 2>&1 &
 APP_PID=$!
 for ((attempt = 0; attempt < 50; attempt++)); do
-	if grep -q "report TCP 10.0.9.3:9002" "${APP_OUTPUT}"; then
+	if grep -q "reports 10.0.9.3:5002" "${APP_OUTPUT}"; then
 		break
 	fi
 	if ! kill -0 "${APP_PID}" 2>/dev/null; then
@@ -236,15 +241,30 @@ for ((attempt = 0; attempt < 50; attempt++)); do
 	fi
 	sleep 0.1
 done
-if ! grep -q "report TCP 10.0.9.3:9002" "${APP_OUTPUT}"; then
+if ! grep -q "reports 10.0.9.3:5002" "${APP_OUTPUT}"; then
 	echo "Timed out waiting for the test application server:" >&2
 	cat "${APP_OUTPUT}" >&2
 	exit 1
 fi
 for protocol in udp tcp; do
-	result="$(ip netns exec "${CLIENT_NS}" env PYTHONPATH="${ROUTER_DIR}" "${PYTHON}" -m apps.client --protocol "${protocol}" --target 10.0.2.2:9001 --report 10.0.9.3:9002 --count 3 --rate 0 --settle 0.1)"
+	result="$(ip netns exec "${CLIENT_NS}" "${PYTHON}" "${ROUTER_DIR}/apps/client.py" --proto "${protocol}" --server 10.0.2.2 --report-server 10.0.9.3 --count 3 --rate 20 --timeout 2 --label namespace-test --log "${APP_LOG_DIR}/client.jsonl" --quiet)"
 	printf '%s\n' "${protocol} app report: ${result}"
-	"${PYTHON}" -c 'import json,sys; result=json.loads(sys.argv[1]); assert (result["good"], result["bad"], result["missing"]) == (3, 0, 0), result' "${result}"
+	"${PYTHON}" - "${result}" "${APP_LOG_DIR}/server.jsonl" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+result = json.loads(sys.argv[1])
+run, summary = result["run"], result["server"]
+assert result["client"] == {"GOOD": 3, "BAD": 0, "NO REPORT": 0}, result
+assert summary["run"] == run and summary["received_good"] == 3, summary
+assert summary["missing"] == 0 and summary["loss_pct"] == 0.0, summary
+assert isinstance(summary["jitter_ms"], float), summary
+records = [json.loads(line) for line in Path(sys.argv[2]).read_text(encoding="utf-8").splitlines() if line]
+received = [r for r in records if r.get("event") == "recv" and r.get("run") == run]
+assert sorted(r["seq"] for r in received) == [0, 1, 2], received
+assert all(r["verdict"] == "GOOD" and isinstance(r["recv_at"], float) for r in received), received
+PY
 done
 
 # Switch the running router to 100% loss through its control socket. This runs

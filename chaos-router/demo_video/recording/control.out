@@ -1,0 +1,110 @@
+=== 1. Pass mode: traffic flows untouched ===
+chaos> ping
+[21:53:58.128] ACK  ping -> mode=pass   (ack in 0.5 ms)
+chaos> pass
+[21:53:58.128] ACK  pass -> mode=pass   released=0   (ack in 0.2 ms)
+    settings  loss 0%   delay 0 ms   jitter 0 ms   reorder 0%   reorder_gap 2   reorder_timeout 1000 ms   corrupt 0%   corrupt_bits 1   bandwidth_kbps 0   bandwidth_queue 1000 ms
+=== 2. UDP: drop the next 5 packets ===
+chaos> filter proto=udp port=5000
+[21:54:04.129] ACK  filter proto=udp port=5000 -> filter={"proto": "udp", "port": 5000}   (ack in 0.4 ms)
+chaos> drop 5
+[21:54:04.130] ACK  drop 5 -> mode=drop   (ack in 0.3 ms)
+=== 3. UDP: delay 2000 ms, then add 0-500 ms jitter ===
+chaos> delay 2000
+[21:54:12.130] ACK  delay 2000 -> mode=delay   value=2000   (ack in 0.3 ms)
+chaos> jitter 500
+[21:54:19.131] ACK  jitter 500 -> mode=delay+jitter   value=500   (ack in 0.2 ms)
+chaos> pass
+[21:54:26.132] ACK  pass -> mode=pass   released=0   (ack in 0.6 ms)
+    settings  loss 0%   delay 0 ms   jitter 0 ms   reorder 0%   reorder_gap 2   reorder_timeout 1000 ms   corrupt 0%   corrupt_bits 1   bandwidth_kbps 0   bandwidth_queue 1000 ms
+=== 4. UDP: intercept, inspect, edit, release ===
+chaos> filter proto=udp port=5000
+[21:54:29.134] ACK  filter proto=udp port=5000 -> filter={"proto": "udp", "port": 5000}   (ack in 0.6 ms)
+chaos> intercept
+[21:54:29.134] ACK  intercept -> mode=intercept   (ack in 0.4 ms)
+chaos> list
+[21:54:31.139] ACK  list -> 10 held packet(s)   (ack in 4.1 ms)
+    #1    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=230 age=1825 ms
+    #2    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=229 age=1625 ms
+    #3    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=230 age=1425 ms
+    #4    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=230 age=1225 ms
+    #5    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=230 age=1025 ms
+    #6    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=229 age=826 ms
+    #7    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=230 age=627 ms
+    #8    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=229 age=427 ms
+    #9    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=229 age=227 ms
+    #10   udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=230 age=27 ms
+chaos> show 1
+[21:54:31.140] ACK  show #1 -> ok   (ack in 0.9 ms)
+    #1    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=230 age=1829 ms
+    text: '{"run":"udp-215354-7937","proto":"udp","seq":176,"sent_at":1797216869.3102732,"body":"msg 176 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","hash":"e513b744af97167ad5388e0bfb97ffa783ec12af58a7c6a43100e79b8675cbd7"}'
+    hex:  7b2272756e223a227564702d3231353335342d37393337222c2270726f746f223a22756470222c22736571223a3137362c2273656e745f6174223a3137393732...
+chaos> edit 1 EDITED BY ROUTER
+[21:54:31.142] ACK  edit #1 payload=EDITED BY ROUTER -> ok   (ack in 2.1 ms)
+    #1    udp   10.0.1.2:33854 -> 10.0.2.2:5000 len=44 age=1832 ms
+    text: 'EDITED BY ROUTER'
+    hex:  45444954454420425920524f55544552
+chaos> release 1
+[21:54:31.143] ACK  release #1 -> id=1   action=passed   (ack in 0.7 ms)
+chaos> release all
+[21:54:33.160] ACK  release all -> released=19   dropped=0   (ack in 15.8 ms)
+chaos> pass
+[21:54:33.161] ACK  pass -> mode=pass   released=0   (ack in 0.9 ms)
+    settings  loss 0%   delay 0 ms   jitter 0 ms   reorder 0%   reorder_gap 2   reorder_timeout 1000 ms   corrupt 0%   corrupt_bits 1   bandwidth_kbps 0   bandwidth_queue 1000 ms
+=== 5. TCP: drop 3 packets ===
+chaos> filter proto=tcp port=5001
+[21:54:39.162] ACK  filter proto=tcp port=5001 -> filter={"proto": "tcp", "port": 5001}   (ack in 0.4 ms)
+chaos> drop 3
+[21:54:39.162] ACK  drop 3 -> mode=drop   (ack in 0.1 ms)
+=== 6. TCP: intercept for 3 s, then release ===
+chaos> intercept
+[21:54:47.163] ACK  intercept -> mode=intercept   (ack in 0.3 ms)
+chaos> list
+[21:54:50.165] ACK  list -> 7 held packet(s)   (ack in 2.1 ms)
+    #21   tcp   10.0.1.2:33368 -> 10.0.2.2:5001 len=255 age=2849 ms
+    #22   tcp   10.0.1.2:33368 -> 10.0.2.2:5001 len=254 age=2653 ms
+    #23   tcp   10.0.1.2:33368 -> 10.0.2.2:5001 len=254 age=2648 ms
+    #24   tcp   10.0.1.2:33368 -> 10.0.2.2:5001 len=255 age=2451 ms
+    #25   tcp   10.0.1.2:33368 -> 10.0.2.2:5001 len=660 age=2441 ms
+    #26   tcp   10.0.1.2:33368 -> 10.0.2.2:5001 len=660 age=2027 ms
+    #27   tcp   10.0.1.2:33368 -> 10.0.2.2:5001 len=660 age=1163 ms
+chaos> release all
+[21:54:50.169] ACK  release all -> released=7   dropped=0   (ack in 2.9 ms)
+chaos> pass
+[21:54:50.169] ACK  pass -> mode=pass   released=2   (ack in 0.7 ms)
+    settings  loss 0%   delay 0 ms   jitter 0 ms   reorder 0%   reorder_gap 2   reorder_timeout 1000 ms   corrupt 0%   corrupt_bits 1   bandwidth_kbps 0   bandwidth_queue 1000 ms
+=== 7a. UDP corruption: flip vs flip-bad ===
+chaos> filter proto=udp port=5000
+[21:54:56.170] ACK  filter proto=udp port=5000 -> filter={"proto": "udp", "port": 5000}   (ack in 0.4 ms)
+chaos> corrupt flip 30
+[21:54:56.171] ACK  corrupt mode=flip 30 -> mode=corrupt   corruption={"mode": "flip", "old": "", "new": ""}   value=30   (ack in 0.4 ms)
+chaos> corrupt flip-bad 30
+[21:55:03.172] ACK  corrupt mode=flip-bad 30 -> mode=corrupt   corruption={"mode": "flip-bad", "old": "", "new": ""}   value=30   (ack in 0.5 ms)
+chaos> pass
+[21:55:11.173] ACK  pass -> mode=pass   released=0   (ack in 0.6 ms)
+    settings  loss 0%   delay 0 ms   jitter 0 ms   reorder 0%   reorder_gap 2   reorder_timeout 1000 ms   corrupt 0%   corrupt_bits 1   bandwidth_kbps 0   bandwidth_queue 1000 ms
+=== 7b. TCP corruption: flip vs flip-bad ===
+chaos> filter proto=tcp port=5001
+[21:55:11.174] ACK  filter proto=tcp port=5001 -> filter={"proto": "tcp", "port": 5001}   (ack in 0.4 ms)
+chaos> corrupt flip 30
+[21:55:11.175] ACK  corrupt mode=flip 30 -> mode=corrupt   corruption={"mode": "flip", "old": "", "new": ""}   value=30   (ack in 0.5 ms)
+chaos> corrupt flip-bad 30
+[21:55:18.177] ACK  corrupt mode=flip-bad 30 -> mode=corrupt   corruption={"mode": "flip-bad", "old": "", "new": ""}   value=30   (ack in 0.7 ms)
+chaos> pass
+[21:55:26.178] ACK  pass -> mode=pass   released=0   (ack in 0.8 ms)
+    settings  loss 0%   delay 0 ms   jitter 0 ms   reorder 0%   reorder_gap 2   reorder_timeout 1000 ms   corrupt 0%   corrupt_bits 1   bandwidth_kbps 0   bandwidth_queue 1000 ms
+=== 8. Summary: UDP loses silently, TCP recovers ===
+chaos> filter clear
+[21:55:29.179] ACK  filter -> filter={}   (ack in 0.4 ms)
+chaos> stats
+[21:55:29.180] ACK  stats -> ok   (ack in 0.3 ms)
+    counters  seen 959  passed 951  dropped 8  delayed 70  reordered 0  stalled 0  throttled 0  corrupted 50  reset 0
+    settings  loss 0%   delay 0 ms   jitter 0 ms   reorder 0%   reorder_gap 2   reorder_timeout 1000 ms   corrupt 0%   corrupt_bits 1   bandwidth_kbps 0   bandwidth_queue 1000 ms
+=== 9. TCP reset: RST to both ends ===
+chaos> filter proto=tcp port=5001
+[21:55:36.181] ACK  filter proto=tcp port=5001 -> filter={"proto": "tcp", "port": 5001}   (ack in 0.3 ms)
+chaos> reset
+[21:55:36.181] ACK  reset -> mode=reset   armed=True   (ack in 0.2 ms)
+chaos> pass
+[21:55:42.182] ACK  pass -> mode=pass   released=0   (ack in 0.8 ms)
+    settings  loss 0%   delay 0 ms   jitter 0 ms   reorder 0%   reorder_gap 2   reorder_timeout 1000 ms   corrupt 0%   corrupt_bits 1   bandwidth_kbps 0   bandwidth_queue 1000 ms

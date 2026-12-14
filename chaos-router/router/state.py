@@ -7,10 +7,11 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, should_reorder
+from .corrupt import MODES as CORRUPT_MODES
+from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, link_schedule, should_corrupt, should_reorder
 
 # The only valid counter names.
-_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "corrupted")
+_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "stalled", "throttled", "corrupted", "reset")
 DEFAULT_MAX_HELD_PACKETS = 256
 
 
@@ -41,6 +42,17 @@ class RouterState:
         self._max_held_packets = max_held_packets
         self._drop_remaining = 0
         self._drop_until = 0.0
+        # Corruption kind and rewrite text. The chance itself is the "corrupt"
+        # setting; these are kept apart because they are text, not numbers.
+        self._corrupt_mode = "flip"
+        self._rewrite_old = b""
+        self._rewrite_new = b""
+        # One-shot TCP reset: the next matching TCP packet ends its connection.
+        self._reset_armed = False
+        # time.monotonic() value when the current stall ends; 0 means no stall.
+        self._stall_until = 0.0
+        # time.monotonic() value when the simulated capped link is next free.
+        self._link_free_at = 0.0
         # Counter returns 0 for missing keys, so counters need no initialization.
         self._counts: Counter[str] = Counter()
 
@@ -99,6 +111,47 @@ class RouterState:
         """Decide whether one packet is held back for reordering (see effects.should_reorder)."""
         return should_reorder(self.settings())
 
+    def should_corrupt(self) -> bool:
+        """Decide whether one packet is corrupted (see effects.should_corrupt)."""
+        return should_corrupt(self.settings())
+
+    def bandwidth_wait(self, size_bytes: int) -> float | None:
+        """Reserve the capped link for one packet (see effects.link_schedule).
+
+        Returns the seconds to hold the packet (0.0 when there is no cap), or
+        None when the link's queue is full and the packet should be dropped.
+        """
+        settings = self.settings()
+        kbps = settings["bandwidth_kbps"]
+        if kbps <= 0:
+            return 0.0
+        # Under the lock, so two packets can never reserve the same link time.
+        with self._lock:
+            scheduled = link_schedule(time.monotonic(), self._link_free_at, size_bytes, kbps, settings["bandwidth_queue_ms"])
+            if scheduled is None:
+                return None
+            wait, self._link_free_at = scheduled
+            return wait
+
+    def set_corruption(self, mode: str, old: bytes = b"", new: bytes = b"") -> None:
+        """Choose the corruption mode, plus the text to swap for "rewrite"."""
+        if mode not in CORRUPT_MODES:
+            raise ValueError(f"corruption mode must be one of: {', '.join(CORRUPT_MODES)}")
+        if mode == "rewrite":
+            if not old:
+                raise ValueError("rewrite needs the text to replace (old)")
+            if len(old) != len(new):
+                raise ValueError("rewrite text must keep the same length (old and new)")
+        with self._lock:
+            self._corrupt_mode = mode
+            self._rewrite_old = old
+            self._rewrite_new = new
+
+    def corruption(self) -> tuple[str, bytes, bytes]:
+        """Return (mode, old, new) for the current corruption setup."""
+        with self._lock:
+            return self._corrupt_mode, self._rewrite_old, self._rewrite_new
+
     def record(self, counter: str) -> int:
         """Increment a named counter and return its new value (used as the "seen" sequence number)."""
         if counter not in _COUNTERS:
@@ -118,11 +171,15 @@ class RouterState:
         with self._lock:
             if self._intercept:
                 return "intercept"
+            if self._reset_armed:
+                return "reset"
+            if self._stall_until > time.monotonic():
+                return "stall"
             if self._drop_remaining > 0 or self._drop_until > time.monotonic():
                 return "drop"
         settings = self.settings()
-        # Any effect above zero is active; strip "_ms" so keys read "delay"/"jitter".
-        active = [key.removesuffix("_ms") for key in EFFECT_KEYS if settings[key] > 0]
+        # Any effect above zero is active; strip the unit so keys read "delay", "bandwidth".
+        active = [key.removesuffix("_ms").removesuffix("_kbps") for key in EFFECT_KEYS if settings[key] > 0]
         return "+".join(active) if active else "pass"
 
     def set_intercept(self, enabled: bool) -> None:
@@ -166,6 +223,45 @@ class RouterState:
         with self._lock:
             self._drop_remaining = count or 0
             self._drop_until = time.monotonic() + seconds if seconds is not None else 0.0
+
+    def start_stall(self, seconds: float) -> float:
+        """Hold every matching packet for the next `seconds`; return when the stall ends (monotonic)."""
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("stall duration must be finite and positive")
+        with self._lock:
+            self._stall_until = time.monotonic() + seconds
+            return self._stall_until
+
+    def stall_deadline(self) -> float | None:
+        """Return when the current stall ends (monotonic), or None when no stall is active."""
+        with self._lock:
+            if self._stall_until > time.monotonic():
+                return self._stall_until
+            return None
+
+    def clear_stall(self) -> None:
+        """End any stall early. Packets already held are released by the caller."""
+        with self._lock:
+            self._stall_until = 0.0
+
+    def arm_reset(self) -> None:
+        """Reset the connection of the next matching TCP packet."""
+        with self._lock:
+            self._reset_armed = True
+
+    def reset_armed(self) -> bool:
+        with self._lock:
+            return self._reset_armed
+
+    def consume_reset(self) -> bool:
+        """Disarm and return True if a reset was armed (only one packet takes it)."""
+        with self._lock:
+            armed, self._reset_armed = self._reset_armed, False
+            return armed
+
+    def clear_reset(self) -> None:
+        with self._lock:
+            self._reset_armed = False
 
     def clear_drop(self) -> None:
         with self._lock:

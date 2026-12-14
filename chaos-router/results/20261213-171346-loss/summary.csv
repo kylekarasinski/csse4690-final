@@ -1,0 +1,5 @@
+run,proto,label,sent,received_intact,loss_pct,bad_copies,duplicates,reordered,reordered_pct,delay_mean_ms,delay_p50_ms,delay_p95_ms,delay_max_ms,jitter_ms,good,bad,no_report,router_packets,router_dropped_packets,router_delayed,tcp_retransmitted_segments,tcp_split_messages
+udp-171347-c3f5,udp,loss=0,50,50,0.0,0,0,0,0.0,0.626,0.584,0.847,1.161,0.173,50,0,0,50,0,0,,
+tcp-171350-741b,tcp,loss=0,50,50,0.0,0,0,0,0.0,0.935,0.912,1.404,1.579,0.228,50,0,0,50,0,0,0,0
+udp-171352-4eb2,udp,loss=20,50,43,14.0,0,0,0,0.0,0.734,0.661,0.989,1.729,0.203,43,0,7,50,7,0,,
+tcp-171358-5fad,tcp,loss=20,50,50,0.0,0,0,0,0.0,46.759,1.048,253.788,374.624,30.531,50,0,0,63,16,0,16,0

@@ -1,0 +1,9 @@
+run,proto,label,sent,received_intact,loss_pct,bad_copies,duplicates,reordered,reordered_pct,delay_mean_ms,delay_p50_ms,delay_p95_ms,delay_max_ms,jitter_ms,good,bad,no_report,router_packets,router_dropped_packets,router_delayed,tcp_retransmitted_segments,tcp_split_messages
+udp-200124-740e,udp,corrupt=0,200,200,0.0,0,0,0,0.0,1.825,1.86,2.753,4.097,0.765,200,0,0,200,0,0,,
+tcp-200134-2d14,tcp,corrupt=0,200,200,0.0,0,0,0,0.0,2.182,2.378,3.238,4.051,0.992,200,0,0,200,0,0,0,0
+udp-200144-b574,udp,corrupt=5,200,192,4.0,7,0,0,0.0,2.084,2.227,2.768,4.173,0.535,192,6,2,200,0,0,,
+tcp-200155-b482,tcp,corrupt=5,200,193,3.5,7,0,0,0.0,2.336,2.473,3.333,5.977,0.879,193,7,0,200,0,0,0,0
+udp-200205-f2cf,udp,corrupt=10,200,177,11.5,22,0,0,0.0,1.971,2.01,2.748,3.317,0.585,177,21,2,200,0,0,,
+tcp-200215-845e,tcp,corrupt=10,200,180,10.0,20,1,0,0.0,2.164,2.331,3.139,3.861,0.857,180,18,2,200,0,0,0,0
+udp-200225-4997,udp,corrupt=20,200,166,17.0,30,0,0,0.0,2.114,2.222,2.823,4.192,0.657,166,28,6,200,0,0,,
+tcp-200238-9a69,tcp,corrupt=20,200,148,26.0,47,0,0,0.0,2.337,2.416,3.257,3.979,0.699,148,44,8,200,0,0,0,0
