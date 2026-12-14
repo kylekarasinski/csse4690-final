@@ -1,0 +1,54 @@
+# Chaos Router live demo, run from the control machine (plan section 11, steps 2-6).
+#   python control/control_cli.py --host 10.0.9.1 --script control/demo_script.txt
+# Keep the client sending a steady stream. Live stats in a second terminal:
+#   python control/control_cli.py --host 10.0.9.1 --watch
+# `pause` waits for Enter so you can point at vm1's report, vm2's log and the router log.
+
+echo === Smoke test: one setting, one acknowledgment ===
+ping
+loss 20
+pause loss 20 is live. Watch vm1's report.
+pass
+
+echo === UDP: drop the next 5 packets ===
+filter proto=udp port=9001
+drop 5
+pause Five sequence numbers should be missing.
+
+echo === UDP: delay, then jitter ===
+delay 2000
+pause Late and out-of-order arrivals.
+jitter 500
+pause Arrival times spread out.
+pass
+
+echo === UDP: intercept, inspect, edit, release ===
+intercept
+sleep 2
+list
+pause Note a packet id from the list. Held packets have not reached vm2.
+# Replace 1 with a real id from `list`:
+show 1
+edit 1 EDITED BY ROUTER
+release 1
+pause vm2 shows the altered payload; vm1 reports BAD for it.
+release all
+pass
+
+echo === TCP: drop 3, the transfer must still complete ===
+filter proto=tcp port=9001
+drop 3
+pause Transfer completes, hashes match, retransmits visible in tcpdump.
+
+echo === TCP: intercept, wait, release ===
+intercept
+sleep 3
+list
+release all
+pause Stall, then recovery.
+
+echo === Effects the router may not have yet: rejected clearly if missing ===
+reorder 3
+pass
+filter clear
+stats
