@@ -17,6 +17,7 @@ from .corrupt import apply_corruption, plan_corruption
 from .log import RouterLog
 from .packet import TCPResizeTracker, packet_details
 from .reorder import ReorderBuffer, release
+from .reset import build_resets, fire
 from .state import RouterState
 
 
@@ -158,6 +159,22 @@ def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: Ro
 			state.record("dropped")
 			router_log.write(packet, "dropped", seen=seen)
 			return
+		# A pending reset fires on the next matching TCP segment: the segment is
+		# dropped and an RST is sent to each end, ending the lab connection.
+		if matches and state.reset_armed():
+			raw = packet.get_payload()
+			resets = None
+			try:
+				resets = build_resets(raw)
+			except RuntimeError:
+				resets = None
+			if resets is not None and state.consume_reset():
+				fire(resets)
+				state.record("reset")
+				router_log.write(packet, "dropped", seen=seen, extra={"reason": "reset"})
+				packet.drop()
+				state.record("dropped")
+				return
 		# During a stall, every matching packet is held and no other effect applies.
 		stall_deadline = state.stall_deadline() if matches and stall_buffer is not None else None
 		if stall_deadline is not None:

@@ -664,6 +664,76 @@ class ChaosRouterTests(unittest.TestCase):
 		self.assertEqual(state.stats()["throttled"], 0)
 		self.assertEqual(state.mode(), "pass")
 
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for reset packet tests")
+	def test_build_resets_uses_segment_numbers_and_skips_non_data(self) -> None:
+		from scapy.layers.inet import IP, TCP, UDP
+		from router.reset import build_resets
+
+		segment = IP(src="10.0.1.2", dst="10.0.2.2") / TCP(sport=41000, dport=5000, flags="PA", seq=1000, ack=7000) / b"hello"
+		to_server, to_client = (IP(raw) for raw in build_resets(bytes(segment)))
+		# RST to the server: client->server direction, seq = this segment's seq.
+		self.assertEqual((to_server.src, to_server.dst), ("10.0.1.2", "10.0.2.2"))
+		self.assertEqual(int(to_server[TCP].flags), 0x04)
+		self.assertEqual(to_server[TCP].seq, 1000)
+		# RST to the client: server->client direction, seq = this segment's ack.
+		self.assertEqual((to_client.src, to_client.dst), ("10.0.2.2", "10.0.1.2"))
+		self.assertEqual(to_client[TCP].seq, 7000)
+		# Non-data segments and UDP cannot anchor a reset.
+		self.assertIsNone(build_resets(bytes(IP(src="10.0.1.2", dst="10.0.2.2") / TCP(flags="S", seq=1))))
+		self.assertIsNone(build_resets(bytes(IP(src="10.0.1.2", dst="10.0.2.2") / TCP(flags="R", seq=1))))
+		self.assertIsNone(build_resets(bytes(IP(src="10.0.1.2", dst="10.0.2.2") / UDP(sport=41000, dport=5000) / b"x")))
+
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for reset callback tests")
+	def test_reset_fires_once_on_next_tcp_segment(self) -> None:
+		from scapy.layers.inet import IP, TCP
+
+		state = RouterState()
+		state.arm_reset()
+		packet = FakePacket()
+		packet.payload = bytes(IP(src="10.0.1.2", dst="10.0.2.2") / TCP(sport=41000, dport=5000, flags="PA", seq=1000, ack=7000) / b"data")
+		sent: list = []
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / "router.jsonl"
+			callback = make_callback(state, FakeScheduler(), RouterLog(str(path)))
+			with patch("router.chaos.fire", lambda packets: sent.extend(packets) or True):
+				callback(packet)
+			record = json.loads(path.read_text(encoding="utf-8").strip())
+
+		self.assertEqual(len(sent), 2)          # one RST to each end
+		self.assertTrue(packet.dropped)
+		self.assertEqual(record["reason"], "reset")
+		self.assertEqual(state.stats()["reset"], 1)
+		# One-shot: it disarms after firing.
+		self.assertFalse(state.reset_armed())
+
+	def test_reset_arms_via_control_and_pass_disarms(self) -> None:
+		state = RouterState()
+		server = ControlServer(("127.0.0.1", 0), state, RouterLog(None))
+		thread = threading.Thread(target=server.serve_forever)
+		thread.start()
+		try:
+			with socket.create_connection(server.server_address) as connection:
+				stream = connection.makefile("rwb")
+				replies = []
+				for request in ({"cmd": "reset"}, {"cmd": "stats"}, {"cmd": "pass"}):
+					stream.write((json.dumps(request) + "\n").encode())
+					stream.flush()
+					replies.append(json.loads(stream.readline()))
+		finally:
+			server.shutdown()
+			server.server_close()
+			thread.join()
+
+		self.assertEqual(replies[0]["mode"], "reset")
+		# stats exposes the live effect block for the dashboard.
+		effects = replies[1]["effects"]
+		self.assertTrue(effects["reset_armed"])
+		self.assertEqual(effects["corruption"]["mode"], "flip")
+		self.assertIn("stall_remaining_s", effects)
+		self.assertIn("held", effects)
+		# pass disarms it.
+		self.assertFalse(state.reset_armed())
+
 	def test_scheduler_releases_retained_packets_on_shutdown(self) -> None:
 		state = RouterState()
 		packet = FakePacket()

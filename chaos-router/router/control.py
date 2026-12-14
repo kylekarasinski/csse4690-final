@@ -135,6 +135,7 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			state.set_intercept(False)
 			state.clear_drop()
 			state.clear_stall()
+			state.clear_reset()
 			self._release_all()
 			self._release_reordered()
 			self._release_stalled()
@@ -212,11 +213,34 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			state.set_intercept(False)
 			state.clear_drop()
 			state.clear_stall()
+			state.clear_reset()
 			released = self._release_all()["released"] + self._release_reordered() + self._release_stalled()
 			return {"ok": True, "mode": "pass", "settings": settings, "released": released}
-		# {"cmd": "stats"}: packet counters plus current settings.
+		# {"cmd": "reset"}: arm a one-shot reset; the next matching TCP segment
+		# is dropped and an RST is sent to each end of the connection.
+		if command == "reset":
+			state.arm_reset()
+			return {"ok": True, "mode": state.mode(), "armed": True}
+		# {"cmd": "stats"}: packet counters, current settings, and live effect
+		# state for the dashboard (all additive; existing keys are unchanged).
 		if command == "stats":
-			return {"ok": True, "stats": state.stats(), "settings": state.settings()}
+			corrupt_mode, corrupt_old, corrupt_new = state.corruption()
+			return {
+				"ok": True,
+				"stats": state.stats(),
+				"settings": state.settings(),
+				"mode": state.mode(),
+				"effects": {
+					"corruption": {
+						"mode": corrupt_mode,
+						"old": corrupt_old.decode("utf-8", "replace"),
+						"new": corrupt_new.decode("utf-8", "replace"),
+					},
+					"stall_remaining_s": round(state.stall_remaining(), 3),
+					"reset_armed": state.reset_armed(),
+					"held": state.held_count(),
+				},
+			}
 		# {"cmd": "ping"}: liveness check; "pong" is the server's wall-clock time.
 		if command == "ping":
 			return {"ok": True, "mode": state.mode(), "pong": time.time()}

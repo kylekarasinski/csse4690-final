@@ -38,13 +38,14 @@ class ParseTests(unittest.TestCase):
 			"corrupt flip-bad 25": {"cmd": "corrupt", "mode": "flip-bad", "value": 25},
 			"corrupt rewrite cat dog 50": {"cmd": "corrupt", "mode": "rewrite", "old": "cat", "new": "dog", "value": 50},
 			"bandwidth 64": {"cmd": "bandwidth", "value": 64}, "bandwidth 0": {"cmd": "bandwidth", "value": 0},
+			"reset": {"cmd": "reset"},
 		}
 		for line, expected in cases.items():
 			with self.subTest(line=line):
 				self.assertEqual(cli.parse_command(line), expected)
 
 	def test_bad_input_is_rejected_before_sending(self):
-		for line in ("", "bogus", "loss", "loss abc", "loss 101", "delay -5", "drop 0", "reorder 101", "reorder_gap 0", "stall 0", "corrupt", "corrupt melt", "corrupt rewrite cat", "corrupt flip 150", "release x", "bandwidth", "bandwidth -1", "bandwidth fast"):
+		for line in ("", "bogus", "loss", "loss abc", "loss 101", "delay -5", "drop 0", "reorder 101", "reorder_gap 0", "stall 0", "corrupt", "corrupt melt", "corrupt rewrite cat", "corrupt flip 150", "release x", "bandwidth", "bandwidth -1", "bandwidth fast", "reset now"):
 			with self.subTest(line=line):
 				with self.assertRaises(cli.UsageError):
 					cli.parse_command(line)

@@ -11,7 +11,7 @@ from .corrupt import MODES as CORRUPT_MODES
 from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, link_schedule, should_corrupt, should_reorder
 
 # The only valid counter names.
-_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "stalled", "throttled", "corrupted")
+_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "stalled", "throttled", "corrupted", "reset")
 DEFAULT_MAX_HELD_PACKETS = 256
 
 
@@ -51,6 +51,8 @@ class RouterState:
         self._stall_until = 0.0
         # time.monotonic() value when the simulated capped link is next free.
         self._link_free_at = 0.0
+        # True while a reset is waiting for the next matching TCP segment.
+        self._reset_armed = False
         # Counter returns 0 for missing keys, so counters need no initialization.
         self._counts: Counter[str] = Counter()
 
@@ -171,6 +173,8 @@ class RouterState:
                 return "intercept"
             if self._stall_until > time.monotonic():
                 return "stall"
+            if self._reset_armed:
+                return "reset"
             if self._drop_remaining > 0 or self._drop_until > time.monotonic():
                 return "drop"
         settings = self.settings()
@@ -234,6 +238,39 @@ class RouterState:
             if self._stall_until > time.monotonic():
                 return self._stall_until
             return None
+
+    def stall_remaining(self) -> float:
+        """Seconds left in the current stall (0.0 when none), for the dashboard."""
+        with self._lock:
+            return max(0.0, self._stall_until - time.monotonic())
+
+    def arm_reset(self) -> None:
+        """Arm a one-shot reset: the next matching TCP segment triggers it."""
+        with self._lock:
+            self._reset_armed = True
+
+    def consume_reset(self) -> bool:
+        """Return True once if a reset is armed, disarming it. False otherwise."""
+        with self._lock:
+            if self._reset_armed:
+                self._reset_armed = False
+                return True
+            return False
+
+    def reset_armed(self) -> bool:
+        """Whether a reset is currently armed (read-only, for the dashboard)."""
+        with self._lock:
+            return self._reset_armed
+
+    def clear_reset(self) -> None:
+        """Disarm a pending reset (used by pass and quit)."""
+        with self._lock:
+            self._reset_armed = False
+
+    def held_count(self) -> int:
+        """How many packets the intercept table currently holds (for the dashboard)."""
+        with self._lock:
+            return len(self._held)
 
     def clear_stall(self) -> None:
         """End any stall early. Packets already held are released by the caller."""

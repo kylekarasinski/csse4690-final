@@ -40,6 +40,7 @@ HELP = """Commands (each is sent as one JSON line and acknowledged):
   corrupt rewrite <old> <new> [percent]   replace text <old> with <new> in packets
   stall <seconds>           hold all packets for N seconds, then release them in order
   bandwidth <kbps>          cap the link speed (0 = no cap); queued packets wait, a full queue drops
+  reset                     drop the next TCP segment and RST both ends of the connection
   intercept                hold packets instead of forwarding
   list | show <id>          held packets
   release <id> | release all   forward held packet(s)
@@ -78,7 +79,7 @@ def parse_command(line: str) -> Dict[str, Any]:
     if not parts:
         raise UsageError("empty command")
     name, args = parts[0].lower(), parts[1:]
-    if name in ("pass", "intercept", "list", "stats"):
+    if name in ("pass", "intercept", "list", "stats", "reset"):
         if args:
             raise UsageError("usage: " + name)
         return {"cmd": name}
