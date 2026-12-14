@@ -1,48 +1,54 @@
 # Test and Project Status
 
-Date: 2026-12-11
+Date: 2026-12-13. Branch `integrate-all`: router, Kyle's effects, Christopher's apps and analysis, Cassius's control CLI.
 
-## Current automated checks
+## Automated checks
 
 | Check | Result | Notes |
 |---|---|---|
-| Project venv unit suite | PASS: 16 tests | Includes Scapy-backed UDP checksum editing and TCP resize/ACK tests. |
-| System Python unit suite | PASS: 12 tests, 4 skipped | The skipped tests require Scapy, which is installed only in `.venv`. |
-| Python compilation | PASS | `router`, `apps`, and `chaos.py` compile under the project venv. |
-| Shell syntax | PASS | `test_namespaces.sh`, `setup_router.sh`, and `teardown.sh`. |
-| Diff whitespace check | PASS | `git diff --check`. |
-| Workspace diagnostics | PASS | No current editor diagnostics reported in the project. |
+| `test_chaos.py` (project venv) | PASS: 31 tests | Router passthrough, loss/delay/jitter/drop, intercept/edit/release, logging, shutdown; reorder, stall, corruption and bandwidth effects; Scapy UDP checksum editing and TCP resize/ACK rewriting; app field names (`run`, `verdict`, `recv_at`, summary `received_good`, `loss_pct`, `jitter_ms`). |
+| `test_control_cli.py` (project venv) | PASS: 17 tests | Command parsing and validation, every command against the real `ControlServer`, health checks, reconnects, scripts, exit codes, demo script parses. |
+| `control/test_control_cli.py` | PASS: 17 tests | Same tests as above, run from the `control` package. |
+| System Python, all three suites | PASS: 59 run, 6 skipped | The skipped tests need Scapy, which is installed only in `.venv`. |
+| Python compilation | PASS | `control`, `router`, `apps`, `analysis`, `chaos.py`, `old/backup`. |
+| Shell syntax | PASS | All four scripts in `scripts/`; all are executable. |
+| Apps on localhost | PASS | Christopher's server and client, 100 messages each: UDP and TCP 100 `GOOD`, 0 `BAD`, 0 `NO REPORT`. `compare.py` finds 0 three-way mismatches. |
+| Control CLI against `ControlServer` | PASS | `ping`, `loss`, `delay`, `jitter`, `reorder`, `reorder_gap`, `corrupt flip`, `corrupt rewrite`, `stall`, `bandwidth`, `drop`, `intercept`, `list`, `release all`, `stats`, `pass` acknowledged. `reset` is rejected: the router does not implement it. |
+| `control/demo_script.txt` dry run | PASS | Every line is accepted by the router's control server. Without traffic, `show 1`, `edit 1` and `release 1` are rejected (no held packet), as expected. |
 
-## Live namespace integration
+## Live namespace runs (need sudo)
 
-The most recent successful live run recorded in the user-provided terminal output passed:
+`sudo ./scripts/test_namespaces.sh` passed on the `Elijah` branch with Christopher's apps: pings crossed the router, UDP and TCP each 3 `GOOD` with matching server summaries, and the live 100% loss setting dropped the next ping. It has not been re-run since Kyle's effects and Cassius's CLI were merged into `integrate-all`.
 
-- Three ICMP pings crossed the namespace router.
-- UDP: 3 sent, 3 received, 3 `GOOD`, 0 `BAD`, 0 missing.
-- TCP: 3 sent, 3 received, 3 `GOOD`, 0 `BAD`, 0 missing.
-- The live 100% loss control setting dropped the next ping.
-- The router reported 20 contiguously numbered packets.
+`sudo ./scripts/run_experiments.sh` sweeps, 200 messages per run at 20/s, results committed under `results/`:
 
-This confirms the namespace topology, forwarding, NFQUEUE verdict path, control update, and UDP/TCP apps cooperating for baseline traffic and loss. The harness started the router with `--resize` and queued both data directions.
+| Sweep | UDP | TCP | Three-way mismatches |
+|---|---|---|---|
+| `20261213-195907-loss` (0, 5, 10, 20, 30%) | Measured loss 0, 5, 8, 25.5, 35%; every lost message is a `NO REPORT` | 0% loss at every setting; mean delay rises from 2.3 ms to 308 ms (p95 1290 ms at 30%) from retransmissions | 0 |
+| `20261213-200258-reorder` (0, 10, 30%) | 10.5% and 34.5% of messages reordered, none lost | 0 reordered at the app (TCP reassembles in order); mean delay 35 ms and 86 ms | 0 |
+| `20261213-200123-corrupt` (0, 5, 10, 20%) | `BAD` 6, 21, 28 | `BAD` 7, 18, 44 | 6 (see below) |
 
-The live test was not repeatable during this status run: `sudo -n ./scripts/test_namespaces.sh` stopped with “a password is required.” No namespaces were created by that attempt.
+The 6 corruption mismatches are a measurement artifact, not a router fault. The router log shows each packet as `"action": "passed", "corrupt": "flip"`, so it was forwarded with a bit flipped. The flip landed in the message's `run` or `seq` text, so the server could not attribute the damaged copy and `compare.py` reports "router forwarded it but server never received it". `compare.py` should count a corrupted packet with an unattributed `BAD` copy as expected.
 
 ## Remaining verification gaps
 
-- No live length-changing TCP edit was performed. Sequence offsets, retransmission replacement, and reverse ACK translation pass constructed Scapy packet tests, but need a real TCP flow test that checks the edited message and subsequent messages at the receiver.
-- The namespace harness did not exercise interception/edit/release, delayed traffic, or actual TCP retransmission recovery end to end.
-- Christopher's `analysis/compare.py`, three-view log joining, experiments, and graphs are not present in the workspace.
-- Kyle's complete effect list and Cassius's dedicated control CLI are outside this report's completed test coverage; available router controls/tests do not demonstrate every planned effect or UI workflow.
+- `test_namespaces.sh` has not been re-run on `integrate-all`.
+- Sweeps not yet run: delay, jitter, bandwidth, stall, drop.
+- No live length-changing TCP edit (`--resize`, milestone 8b). Sequence offsets, retransmission replacement and reverse ACK translation pass constructed Scapy packet tests only.
+- Not exercised live by a script: UDP intercept/edit/release (milestones 5 and 6), TCP intercept stall and retransmissions in tcpdump (milestone 7), TCP `flip-bad` retransmission (milestone 8). The demo script covers all of these, so a rehearsal verifies them.
+- `reset` (TCP RST injection) is not implemented in the router.
+- Everything has run in namespaces only, not on separate VMs.
 
 ## Commands to reproduce
 
 From `chaos-router/`:
 
 ```bash
-.venv/bin/python -m unittest -v test_chaos.py
-python -m unittest -v test_chaos.py
-.venv/bin/python -m compileall -q router apps chaos.py
-bash -n scripts/test_namespaces.sh scripts/setup_router.sh scripts/teardown.sh
+.venv/bin/python -m unittest -v test_chaos.py test_control_cli.py control.test_control_cli
+python -m unittest test_chaos.py test_control_cli.py control.test_control_cli
+bash -n scripts/*.sh
 git diff --check
 sudo ./scripts/test_namespaces.sh
+sudo ./scripts/run_experiments.sh
+sudo SETTING=delay VALUES="0 50 100 200" ./scripts/run_experiments.sh
 ```
