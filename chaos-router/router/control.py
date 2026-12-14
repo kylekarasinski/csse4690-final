@@ -13,7 +13,7 @@ from .reorder import ReorderBuffer, release
 from .state import RouterState
 
 # Maps the short command name to the RouterState setting it controls.
-_DIRECT_SETTINGS = {"loss": "loss", "delay": "delay_ms", "jitter": "jitter_ms", "reorder": "reorder", "reorder_gap": "reorder_gap"}
+_DIRECT_SETTINGS = {"loss": "loss", "delay": "delay_ms", "jitter": "jitter_ms", "reorder": "reorder", "reorder_gap": "reorder_gap", "bandwidth": "bandwidth_kbps"}
 # Commands sent as a percentage (e.g. 20) and stored as a fraction (0.2).
 _PERCENT_COMMANDS = frozenset({"loss", "reorder"})
 
@@ -134,11 +134,51 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			state.update_settings(DEFAULTS)
 			state.set_intercept(False)
 			state.clear_drop()
+			state.clear_stall()
+			state.clear_reset()
 			self._release_all()
 			self._release_reordered()
+			self._release_stalled()
 			if self.server.stop_event is not None:
 				self.server.stop_event.set()
 			return {"ok": True, "mode": "pass", "stopping": True}
+		# {"cmd": "stall", "value": seconds}: hold every matching packet for that
+		# long, starting now, then release them all in arrival order.
+		if command == "stall":
+			seconds = request.get("value")
+			# bool is a subclass of int, so float(True) would silently succeed; reject it.
+			if isinstance(seconds, bool):
+				raise ValueError("stall value must be a number of seconds")
+			try:
+				seconds = float(seconds)
+			except (TypeError, ValueError) as exc:
+				raise ValueError("stall value must be a number of seconds") from exc
+			state.start_stall(seconds)
+			return {"ok": True, "mode": state.mode(), "value": seconds}
+		# {"cmd": "corrupt", "mode": "flip"|"flip-bad"|"rewrite", "value": percent,
+		#  "old": text, "new": text}: corrupt that share of matching packets.
+		# value defaults to 100; old/new are only used (and required) by rewrite.
+		if command == "corrupt":
+			old = request.get("old", "")
+			new = request.get("new", "")
+			if not isinstance(old, str) or not isinstance(new, str):
+				raise ValueError("old and new must be text")
+			percent = request.get("value", 100)
+			# bool is a subclass of int, so float(True) would silently succeed; reject it.
+			if isinstance(percent, bool):
+				raise ValueError("corrupt value must be a number")
+			try:
+				percent = float(percent)
+			except (TypeError, ValueError) as exc:
+				raise ValueError("corrupt value must be a number") from exc
+			# Validate the percentage before changing the mode, so a bad
+			# command leaves the previous setup fully in place.
+			if not 0 <= percent <= 100:
+				raise ValueError("corrupt value must be between 0 and 100")
+			state.set_corruption(request.get("mode", "flip"), old.encode("utf-8"), new.encode("utf-8"))
+			state.update_settings({"corrupt": percent / 100})
+			mode, old_bytes, new_bytes = state.corruption()
+			return {"ok": True, "mode": state.mode(), "corruption": {"mode": mode, "old": old_bytes.decode("utf-8"), "new": new_bytes.decode("utf-8")}, "value": percent}
 		# {"cmd": "set", <setting>: <value>, ...}: update several settings at once.
 		if command == "set":
 			# Everything except "cmd" is treated as a setting; state validates the keys/values.
@@ -147,7 +187,7 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 				return {"ok": False, "error": "no settings supplied"}
 			settings = state.update_settings(updates)
 			return {"ok": True, "settings": settings}
-		# {"cmd": "loss"|"delay"|"jitter"|"reorder"|"reorder_gap", "value": N}: shortcut for one setting.
+		# {"cmd": "loss"|"delay"|"jitter"|"reorder"|"reorder_gap"|"bandwidth", "value": N}: shortcut for one setting.
 		if command in _DIRECT_SETTINGS:
 			if "value" not in request:
 				return {"ok": False, "error": "value is required"}
@@ -172,11 +212,35 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			settings = state.update_settings(DEFAULTS)
 			state.set_intercept(False)
 			state.clear_drop()
-			released = self._release_all()["released"] + self._release_reordered()
+			state.clear_stall()
+			state.clear_reset()
+			released = self._release_all()["released"] + self._release_reordered() + self._release_stalled()
 			return {"ok": True, "mode": "pass", "settings": settings, "released": released}
-		# {"cmd": "stats"}: packet counters plus current settings.
+		# {"cmd": "reset"}: arm a one-shot reset; the next matching TCP segment
+		# is dropped and an RST is sent to each end of the connection.
+		if command == "reset":
+			state.arm_reset()
+			return {"ok": True, "mode": state.mode(), "armed": True}
+		# {"cmd": "stats"}: packet counters, current settings, and live effect
+		# state for the dashboard (all additive; existing keys are unchanged).
 		if command == "stats":
-			return {"ok": True, "stats": state.stats(), "settings": state.settings()}
+			corrupt_mode, corrupt_old, corrupt_new = state.corruption()
+			return {
+				"ok": True,
+				"stats": state.stats(),
+				"settings": state.settings(),
+				"mode": state.mode(),
+				"effects": {
+					"corruption": {
+						"mode": corrupt_mode,
+						"old": corrupt_old.decode("utf-8", "replace"),
+						"new": corrupt_new.decode("utf-8", "replace"),
+					},
+					"stall_remaining_s": round(state.stall_remaining(), 3),
+					"reset_armed": state.reset_armed(),
+					"held": state.held_count(),
+				},
+			}
 		# {"cmd": "ping"}: liveness check; "pong" is the server's wall-clock time.
 		if command == "ping":
 			return {"ok": True, "mode": state.mode(), "pong": time.time()}
@@ -247,6 +311,12 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			return 0
 		return release(self.server.reorder_buffer.take_all(), self.server.router_state, self.server.router_log)
 
+	def _release_stalled(self) -> int:
+		"""Release every packet held by a stall; return the count."""
+		if self.server.stall_buffer is None:
+			return 0
+		return release(self.server.stall_buffer.take_all(), self.server.router_state, self.server.router_log)
+
 	def _reply(self, response: dict[str, Any]) -> None:
 		"""Send one JSON object as a single newline-terminated line."""
 		self.wfile.write((json.dumps(response) + "\n").encode("utf-8"))
@@ -263,7 +333,7 @@ class ControlServer(socketserver.ThreadingTCPServer):
 	# Shared with every handler via self.server.router_state.
 	router_state: RouterState
 
-	def __init__(self, address: tuple[str, int], state: RouterState, router_log: RouterLog | None = None, stop_event: threading.Event | None = None, checksum_mode: str = "fix", tcp_tracker: TCPResizeTracker | None = None, resize_enabled: bool = False, reorder_buffer: ReorderBuffer | None = None) -> None:
+	def __init__(self, address: tuple[str, int], state: RouterState, router_log: RouterLog | None = None, stop_event: threading.Event | None = None, checksum_mode: str = "fix", tcp_tracker: TCPResizeTracker | None = None, resize_enabled: bool = False, reorder_buffer: ReorderBuffer | None = None, stall_buffer: ReorderBuffer | None = None) -> None:
 		# Set before super().__init__ so it exists as soon as the socket is bound
 		# and a client could connect.
 		self.router_state = state
@@ -273,4 +343,5 @@ class ControlServer(socketserver.ThreadingTCPServer):
 		self.tcp_tracker = tcp_tracker
 		self.resize_enabled = resize_enabled
 		self.reorder_buffer = reorder_buffer
+		self.stall_buffer = stall_buffer
 		super().__init__(address, ControlRequestHandler)

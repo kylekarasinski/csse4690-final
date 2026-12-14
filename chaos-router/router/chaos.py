@@ -4,6 +4,7 @@ import argparse
 import heapq
 import itertools
 import json
+import select
 import signal
 import sys
 import threading
@@ -12,9 +13,11 @@ from collections.abc import Iterable
 from typing import Any
 
 from .control import ControlServer
+from .corrupt import apply_corruption, plan_corruption
 from .log import RouterLog
 from .packet import TCPResizeTracker, packet_details
 from .reorder import ReorderBuffer, release
+from .reset import build_resets, fire
 from .state import RouterState
 
 
@@ -93,10 +96,38 @@ class PacketScheduler:
 			self._state.record("passed")
 
 
-def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog, tcp_tracker: TCPResizeTracker | None = None, reorder_buffer: ReorderBuffer | None = None):
+def _plan_corruption(state: RouterState, packet: Any) -> tuple[str, bytes] | None:
+	"""Return (mode, corrupted payload) when this packet will be corrupted, else None."""
+	if not state.should_corrupt():
+		return None
+	mode, old, new = state.corruption()
+	try:
+		corrupted = plan_corruption(packet, mode, int(state.settings()["corrupt_bits"]), old, new)
+	except (ValueError, RuntimeError):
+		# Unparseable packet, or Scapy missing: forward it unchanged.
+		return None
+	return None if corrupted is None else (mode, corrupted)
+
+
+def _apply_corruption(state: RouterState, packet: Any, corruption: tuple[str, bytes] | None) -> None:
+	"""Write a planned corruption into the packet and count it."""
+	if corruption is None:
+		return
+	try:
+		apply_corruption(packet, *corruption)
+	except (ValueError, RuntimeError):
+		# The packet cannot be rewritten (e.g. a fragmented UDP datagram): forward it unchanged.
+		return
+	state.record("corrupted")
+
+
+def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog, tcp_tracker: TCPResizeTracker | None = None, reorder_buffer: ReorderBuffer | None = None, stall_buffer: ReorderBuffer | None = None):
 	"""Build the per-packet NFQUEUE callback, closed over shared state, scheduler, and log.
 
-	reorder_buffer is optional: without one, the reorder effect is off.
+	reorder_buffer and stall_buffer are optional: without one, that effect is off.
+	The stall buffer is a second ReorderBuffer used only for its deadlines:
+	every stalled packet shares the stall's end time, so they are released
+	together, in arrival order, by ReorderBuffer.expired().
 	"""
 	def handle(packet: Any) -> None:
 		# "seen" returns this packet's sequence number among all packets seen.
@@ -128,6 +159,30 @@ def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: Ro
 			state.record("dropped")
 			router_log.write(packet, "dropped", seen=seen)
 			return
+		# A pending reset fires on the next matching TCP segment: the segment is
+		# dropped and an RST is sent to each end, ending the lab connection.
+		if matches and state.reset_armed():
+			raw = packet.get_payload()
+			resets = None
+			try:
+				resets = build_resets(raw)
+			except RuntimeError:
+				resets = None
+			if resets is not None and state.consume_reset():
+				fire(resets)
+				state.record("reset")
+				router_log.write(packet, "dropped", seen=seen, extra={"reason": "reset"})
+				packet.drop()
+				state.record("dropped")
+				return
+		# During a stall, every matching packet is held and no other effect applies.
+		stall_deadline = state.stall_deadline() if matches and stall_buffer is not None else None
+		if stall_deadline is not None:
+			# gap is unused here: stalled packets are released only by their deadline.
+			if stall_buffer.hold(packet, seen, gap=1, timeout_seconds=max(0.0, stall_deadline - time.monotonic())):
+				state.record("stalled")
+				router_log.write(packet, "stalled", seen=seen)
+				return
 		# decide() returns None => drop, a positive float => delay (seconds), 0 => pass.
 		delay_seconds = state.decide() if matches else 0
 		if delay_seconds is None:
@@ -136,20 +191,42 @@ def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: Ro
 			packet.drop()
 			state.record("dropped")
 			return
+		# Corruption is planned now but applied only after this packet's log
+		# line is written: the log reads each message's run/seq from the
+		# payload, and a flipped bit could make them unreadable.
+		corruption = _plan_corruption(state, packet) if matches else None
+		extra = {"corrupt": corruption[0]} if corruption else None
 		if matches and reorder_buffer is not None and state.should_reorder():
 			settings = state.settings()
 			# hold() returns False when the buffer is full; the packet then continues normally.
 			if reorder_buffer.hold(packet, seen, int(settings["reorder_gap"]), settings["reorder_timeout_ms"] / 1000):
 				state.record("reordered")
-				router_log.write(packet, "reordered", seen=seen)
+				router_log.write(packet, "reordered", seen=seen, extra=extra)
+				_apply_corruption(state, packet, corruption)
 				return
+		# Bandwidth cap: reserve time on the simulated link. The wait is added on
+		# top of any delay, and a full queue drops the packet like a real router.
+		if matches:
+			size = packet.get_payload_len() if hasattr(packet, "get_payload_len") else len(packet.get_payload())
+			wait = state.bandwidth_wait(size)
+			if wait is None:
+				router_log.write(packet, "dropped", seen=seen, extra={"reason": "bandwidth"})
+				packet.drop()
+				state.record("dropped")
+				return
+			if wait > 0:
+				state.record("throttled")
+				delay_seconds += wait
+				extra = {**(extra or {}), "bandwidth_ms": round(wait * 1000, 3)}
 		if delay_seconds > 0:
 			# Verdict is deferred: the scheduler accepts the packet later.
 			state.record("delayed")
-			router_log.write(packet, "delayed", delay_seconds * 1000, seen)
+			router_log.write(packet, "delayed", delay_seconds * 1000, seen, extra=extra)
+			_apply_corruption(state, packet, corruption)
 			scheduler.schedule(packet, delay_seconds, seen)
 		else:
-			router_log.write(packet, "passed", seen=seen)
+			router_log.write(packet, "passed", seen=seen, extra=extra)
+			_apply_corruption(state, packet, corruption)
 			packet.accept()
 			state.record("passed")
 		# This packet went past any held-back ones, so count them down and
@@ -186,6 +263,7 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 	queue = NetfilterQueue()
 	scheduler = PacketScheduler(state, router_log)
 	reorder_buffer = ReorderBuffer(max_held_packets)
+	stall_buffer = ReorderBuffer(max_held_packets)
 	# Set by the signal handler to tell the main loop to exit.
 	stopping = threading.Event()
 	control_server: ControlServer | None = None
@@ -206,23 +284,30 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 	signal.signal(signal.SIGUSR1, lambda _signum, _frame: print_stats(state))
 
 	try:
-		queue.bind(queue_num, make_callback(state, scheduler, router_log, tcp_tracker, reorder_buffer), max_len=queue_maxlen)
+		queue.bind(queue_num, make_callback(state, scheduler, router_log, tcp_tracker, reorder_buffer, stall_buffer), max_len=queue_maxlen)
 		bound = True
 		# Control server runs in a daemon thread so it can't block process exit.
-		control_server = ControlServer((control_host, control_port), state, router_log, stopping, checksum_mode, tcp_tracker, resize_enabled, reorder_buffer)
+		control_server = ControlServer((control_host, control_port), state, router_log, stopping, checksum_mode, tcp_tracker, resize_enabled, reorder_buffer, stall_buffer)
 		control_thread = threading.Thread(target=control_server.serve_forever, name="control-server", daemon=True)
 		control_thread.start()
 
 		# Startup banner; reports the actual bound port (useful if control_port was 0).
 		print(json.dumps({"status": "running", "queue": queue_num, "maxlen": queue_maxlen, "control": f"{control_host}:{control_server.server_address[1]}", "log": log_path}), flush=True)
 
-		# Poll non-blockingly so the loop can notice `stopping` promptly;
-		# the short wait avoids busy-spinning and exits early when stopping is set.
+		# Sleep until the kernel has a packet for us, then handle every packet
+		# waiting (run(block=False) drains the queue). Polling on a timer instead
+		# made each packet wait for the next tick, adding up to 10 ms of delay.
+		# The 10 ms select timeout bounds how late a reorder/stall timeout or a
+		# stop request can be noticed while no packets are arriving.
+		queue_fd = queue.get_fd()
 		while not stopping.is_set():
-			queue.run(block=False)
+			ready, _, _ = select.select([queue_fd], [], [], 0.01)
+			if ready:
+				queue.run(block=False)
 			# Release held-back packets whose timeout passed (e.g. traffic stopped).
 			release(reorder_buffer.expired(), state, router_log)
-			stopping.wait(0.01)
+			# Release stalled packets once the stall has ended.
+			release(stall_buffer.expired(), state, router_log)
 	finally:
 		# Cleanup order: stop control, flush delayed and intercepted packets,
 		# unbind the queue, then print final stats.
@@ -232,6 +317,7 @@ def run(queue_num: int = 0, queue_maxlen: int = 4096, log_path: str | None = Non
 			control_thread.join()
 		scheduler.close()
 		release(reorder_buffer.take_all(), state, router_log)
+		release(stall_buffer.take_all(), state, router_log)
 		for _packet_id, held in state.take_all_held():
 			try:
 				if tcp_tracker is not None:
