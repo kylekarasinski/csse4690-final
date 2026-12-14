@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import socket
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -44,9 +45,13 @@ class Server:
         line = json.dumps(record, sort_keys=True)
         if record.get("event") == "recv":
             reason = f" ({record['reason']})" if record.get("reason") else ""
-            print(f"{record['verdict']} {record['proto']} seq={record['seq']}{reason}", flush=True)
+            text = f"{record['verdict']} {record['proto']} seq={record['seq']}{reason}"
         else:
-            print(line, flush=True)
+            text = line
+        # One write per line: the UDP and TCP threads print at the same time, and
+        # print() writes the text and the newline separately, so lines could merge.
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
         if self.log_path:
             with self.lock, self.log_path.open("a", encoding="utf-8") as f:
                 f.write(line + "\n")

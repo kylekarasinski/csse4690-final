@@ -64,10 +64,23 @@ class Client:
                 if rep.get("type") == "summary" and rep.get("run") == self.run:
                     self.summary = rep
                     self.summary_ready.set()
-                elif rep.get("type") == "report" and rep.get("run") in (self.run, None):
+                elif rep.get("type") == "report" and self.owns(rep):
                     self.on_report(rep)
         except OSError:
             pass
+
+    def owns(self, rep: dict[str, Any]) -> bool:
+        """True if a report is about this client's messages.
+
+        The server sends every report to every report connection. A damaged
+        message can lose its run id, so a report with no run is still taken,
+        but only if it arrived on this client's protocol (the server sets proto
+        from the socket it read, not from the damaged message). Without that
+        check, a UDP and a TCP client running at once both claim it.
+        """
+        if rep.get("run") == self.run:
+            return True
+        return rep.get("run") is None and rep.get("proto") == self.a.proto
 
     def on_report(self, rep: dict[str, Any]) -> None:
         seq, verdict, now = rep.get("seq"), rep.get("verdict"), time.time()
@@ -135,6 +148,7 @@ class Client:
         body_pad = "x" * max(0, a.body_size)
         interval = 1 / a.rate if a.rate > 0 else 0.0  # --rate 0: send as fast as the socket allows
         next_send = time.monotonic()
+        sent = 0  # messages actually sent: fewer than --count if the connection is reset
         try:
             for seq in range(a.count):
                 msg = m.make_message(self.run, a.proto, seq, f"msg {seq} {body_pad}")
@@ -142,6 +156,7 @@ class Client:
                     self.pending[seq] = msg["sent_at"] + a.timeout
                 payload = m.encode(msg)
                 send(payload)
+                sent = seq + 1
                 self.log({"event": "sent", "seq": seq, "sent_at": msg["sent_at"], "hash": msg["hash"], "bytes": len(payload)})
                 self.expire()
                 if interval:
@@ -161,7 +176,7 @@ class Client:
         if a.proto == "tcp":
             data.close()
 
-        report.sendall((json.dumps({"cmd": "summary", "run": self.run, "proto": a.proto, "sent": a.count}) + "\n").encode())
+        report.sendall((json.dumps({"cmd": "summary", "run": self.run, "proto": a.proto, "sent": sent}) + "\n").encode())
         self.summary_ready.wait(5)
         report.close()
 

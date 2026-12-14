@@ -1,0 +1,76 @@
+# Control script for the recorded demo (demo_video/record_demo.sh).
+# Same steps as control/demo_script.txt (plan section 11), with timed waits
+# instead of `pause`, and a final TCP reset. The router is started fresh, so
+# the first intercepted packet is #1.
+
+echo === 1. Pass mode: traffic flows untouched ===
+ping
+pass
+sleep 6
+
+echo === 2. UDP: drop the next 5 packets ===
+filter proto=udp port=5000
+drop 5
+sleep 8
+
+echo === 3. UDP: delay 2000 ms, then add 0-500 ms jitter ===
+delay 2000
+sleep 7
+jitter 500
+sleep 7
+pass
+sleep 3
+
+echo === 4. UDP: intercept, inspect, edit, release ===
+filter proto=udp port=5000
+intercept
+sleep 2
+list
+show 1
+edit 1 EDITED BY ROUTER
+release 1
+sleep 2
+release all
+pass
+sleep 6
+
+echo === 5. TCP: drop 3 packets ===
+filter proto=tcp port=5001
+drop 3
+sleep 8
+
+echo === 6. TCP: intercept for 3 s, then release ===
+intercept
+sleep 3
+list
+release all
+pass
+sleep 6
+
+echo === 7a. UDP corruption: flip vs flip-bad ===
+filter proto=udp port=5000
+corrupt flip 30
+sleep 7
+corrupt flip-bad 30
+sleep 8
+pass
+
+echo === 7b. TCP corruption: flip vs flip-bad ===
+filter proto=tcp port=5001
+corrupt flip 30
+sleep 7
+corrupt flip-bad 30
+sleep 8
+pass
+sleep 3
+
+echo === 8. Summary: UDP loses silently, TCP recovers ===
+filter clear
+stats
+sleep 7
+
+echo === 9. TCP reset: RST to both ends ===
+filter proto=tcp port=5001
+reset
+sleep 6
+pass

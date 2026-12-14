@@ -357,6 +357,16 @@ class ChaosRouterTests(unittest.TestCase):
 					self.assertEqual(summary["loss_pct"], 0.0)
 					self.assertIsInstance(summary["jitter_ms"], float)
 
+	def test_client_takes_runless_reports_only_for_its_own_protocol(self) -> None:
+		# The server sends every report to every client. A report whose run id
+		# was destroyed by corruption must not be claimed by the other protocol's client.
+		args = SimpleNamespace(proto="tcp", label="demo", log=None, quiet=True)
+		client = Client(args)
+		self.assertTrue(client.owns({"type": "report", "run": client.run, "proto": "tcp", "seq": 1}))
+		self.assertTrue(client.owns({"type": "report", "run": None, "proto": "tcp", "seq": 1}))
+		self.assertFalse(client.owns({"type": "report", "run": None, "proto": "udp", "seq": 1}))
+		self.assertFalse(client.owns({"type": "report", "run": "udp-000000-abcd", "proto": "udp", "seq": 1}))
+
 	def test_jitter_is_included_in_delay_decision(self) -> None:
 		state = RouterState()
 		state.update_settings({"delay_ms": 20, "jitter_ms": 10})
