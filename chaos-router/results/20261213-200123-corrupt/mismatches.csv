@@ -1,0 +1,7 @@
+run,proto,seq,problem,router_actions,client_verdict,copies_received
+udp-200144-b574,udp,163,router forwarded it but server never received it,passed,NO REPORT,0
+udp-200205-f2cf,udp,35,router forwarded it but server never received it,passed,NO REPORT,0
+udp-200225-4997,udp,60,router forwarded it but server never received it,passed,NO REPORT,0
+udp-200225-4997,udp,62,router forwarded it but server never received it,passed,NO REPORT,0
+udp-200225-4997,udp,68,router forwarded it but server never received it,passed,NO REPORT,0
+udp-200225-4997,udp,83,router forwarded it but server never received it,passed,NO REPORT,0
