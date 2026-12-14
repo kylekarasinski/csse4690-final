@@ -224,9 +224,112 @@ LOCAL_HELP = [
     ("watch [seconds]", "live stats dashboard until Ctrl-C"),
     ("reconnect", "drop and re-open the control connection"),
     ("raw on|off", "show the exact JSON sent and received"),
+    ("results", "basic statistics for this run: per-stream GOOD/BAD/NO REPORT, delay, jitter, router counters"),
+    ("logs", "where every log of this run lives (set with --logs DIR)"),
     ("sleep <s> | echo <text> | pause [text]", "scripting helpers"),
     ("exit", "leave this program; the router keeps running"),
 ]
+
+
+# ----------------------------------------------------------- run statistics --
+# Read from the logs the apps and router write (--logs DIR), not from the router:
+# only vm1 knows what was sent and only vm2 knows what arrived.
+
+LOG_FILES = [
+    ("client.jsonl", "vm1 clients: every message sent and the GOOD/BAD/NO REPORT verdict for it"),
+    ("server.jsonl", "vm2 server: every message received, hash check, arrival time"),
+    ("router.jsonl", "router: one record per packet decision (passed, dropped, delayed, ...)"),
+    ("udp.out", "vm1 UDP client console output"),
+    ("tcp.out", "vm1 TCP client console output"),
+    ("server.out", "vm2 server console output"),
+    ("router.out", "router console output"),
+]
+
+
+def _read_jsonl(path: str) -> List[Dict[str, Any]]:
+    rows = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    continue  # a line still being written
+    except OSError:
+        pass
+    return rows
+
+
+def log_lines(log_dir: str) -> List[str]:
+    out = ["logs for this run: %s" % os.path.abspath(log_dir)]
+    for name, text in LOG_FILES:
+        path = os.path.join(log_dir, name)
+        if os.path.exists(path):
+            out.append("  %-13s %8.1f kB  %s" % (name, os.path.getsize(path) / 1000, text))
+    if len(out) == 1:
+        out.append("  (no log files there yet)")
+    out.append("analyse afterwards: python analysis/compare.py --client %s --server %s --router %s" % tuple(
+        os.path.join(log_dir, n) for n in ("client.jsonl", "server.jsonl", "router.jsonl")))
+    return out
+
+
+def run_stats(log_dir: str) -> List[Dict[str, Any]]:
+    """One entry per client run: counts of verdicts plus delay and jitter of intact messages."""
+    runs: Dict[str, Dict[str, Any]] = {}
+    for r in _read_jsonl(os.path.join(log_dir, "client.jsonl")):
+        run = r.get("run")
+        if not run:
+            continue
+        st = runs.setdefault(run, {"run": run, "proto": r.get("proto"), "sent": 0, "verdict": {}, "error": None})
+        event = r.get("event")
+        if event == "sent":
+            st["sent"] += 1
+        elif event in ("report", "no_report") and r.get("seq") is not None:
+            # First verdict per message, as the client counts it.
+            st["verdict"].setdefault(r["seq"], r.get("verdict") if event == "report" else "NO REPORT")
+        elif event == "send_error":
+            st["error"] = r.get("error")
+    delays: Dict[str, List[Tuple[int, float]]] = {}
+    for r in _read_jsonl(os.path.join(log_dir, "server.jsonl")):
+        if r.get("event") == "recv" and r.get("verdict") == "GOOD" and r.get("run") in runs:
+            try:
+                delays.setdefault(r["run"], []).append((r["seq"], (r["recv_at"] - r["sent_at"]) * 1000))
+            except (KeyError, TypeError):
+                continue
+    out = []
+    for run, st in runs.items():
+        v = list(st["verdict"].values())
+        d = [ms for _, ms in sorted(delays.get(run, []))]
+        out.append({
+            "run": run, "proto": st["proto"], "sent": st["sent"],
+            "good": v.count("GOOD"), "bad": v.count("BAD"), "no_report": v.count("NO REPORT"),
+            "waiting": max(0, st["sent"] - len(v)),  # a message whose send failed still times out as NO REPORT
+            "delay_ms": sum(d) / len(d) if d else None,
+            "jitter_ms": sum(abs(b - a) for a, b in zip(d, d[1:])) / (len(d) - 1) if len(d) > 1 else None,
+            "error": st["error"],
+        })
+    return out
+
+
+def stats_lines(log_dir: str) -> List[str]:
+    rows = run_stats(log_dir)
+    if not rows:
+        return ["no client runs logged in %s yet" % os.path.abspath(log_dir)]
+    out = ["  %-17s %-5s %7s %7s %6s %10s %8s %8s %10s %10s" % (
+        "run", "proto", "sent", "GOOD", "BAD", "NO REPORT", "waiting", "lost %", "delay ms", "jitter ms")]
+    for r in rows:
+        decided = r["sent"] - r["waiting"]
+        out.append("  %-17s %-5s %7d %7d %6d %10d %8d %8s %10s %10s" % (
+            r["run"], r["proto"], r["sent"], r["good"], r["bad"], r["no_report"], r["waiting"],
+            "%.1f" % (100.0 * r["no_report"] / decided) if decided else "-",
+            "%.1f" % r["delay_ms"] if r["delay_ms"] is not None else "-",
+            "%.1f" % r["jitter_ms"] if r["jitter_ms"] is not None else "-"))
+        if r["error"]:
+            out.append("      %s stream ended: %s" % (r["proto"], r["error"]))
+    out.append("  GOOD = arrived intact; BAD = arrived damaged; NO REPORT = never arrived (lost %); "
+               "waiting = sent, verdict not in yet.")
+    out.append("  delay and jitter are vm1 -> vm2 one-way, over intact messages only.")
+    return out
 
 
 class Parsed:
@@ -643,6 +746,22 @@ class Session:
         if word == "echo":
             c.say(rest)
             return 0
+        if word in ("results", "logs"):
+            log_dir = getattr(self.args, "logs", None)
+            if not log_dir:
+                c.say("no log directory known: start the CLI with --logs DIR (scripts/live_demo.sh does this)")
+                return 1
+            if word == "logs":
+                for line in log_lines(log_dir):
+                    c.say(line)
+                return 0
+            c.say(c.paint("Run statistics (from the vm1 and vm2 logs)", "1"))
+            for line in stats_lines(log_dir):
+                c.say(line)
+            c.say(c.paint("Router counters", "1"))
+            code = self.send(Parsed("stats", {"cmd": "stats"}))
+            c.say("logs: %s   (`logs` lists every file)" % os.path.abspath(log_dir))
+            return code
         if word == "sleep":
             try:
                 time.sleep(_num(rest.strip(), "sleep seconds"))
@@ -751,7 +870,7 @@ class Session:
     def repl(self) -> int:
         c = self.console
         if readline:
-            names = sorted([cmd.name for cmd in COMMANDS] + ["help", "send", "json", "status", "watch", "reconnect", "raw", "exit"])
+            names = sorted([cmd.name for cmd in COMMANDS] + ["help", "send", "json", "status", "watch", "reconnect", "raw", "exit", "results", "logs"])
             readline.set_completer(lambda text, n: ([x for x in names if x.startswith(text)] + [None])[n])
             readline.parse_and_bind("tab: complete")
         while not self.exit_requested:
@@ -787,6 +906,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--interval", type=float, default=1.0, help="dashboard refresh seconds (default %(default)s)")
     p.add_argument("--script", metavar="FILE", help="run commands from a file, then exit")
     p.add_argument("--keep-going", action="store_true", help="with --script, continue after a rejected command")
+    p.add_argument("--logs", metavar="DIR", default=os.environ.get("CHAOS_LOGS"),
+                   help="folder with this run's client/server/router logs, for `results` and `logs` (default $CHAOS_LOGS)")
     p.add_argument("--raw", action="store_true", help="also print the exact JSON sent and received")
     p.add_argument("--yes", action="store_true", help="do not ask before `quit` stops the router")
     p.add_argument("--no-color", action="store_true")
@@ -827,7 +948,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                       args.stats_interval, args.fail_after, on_recover=link.close)
     session = Session(args, console, link, monitor)
     console.say("Chaos Router control interface  ->  %s:%d" % (args.host, args.port))
-    console.say("Type `help` for commands, `watch` for live stats, `exit` to leave (Ctrl-D also works).")
+    console.say("Type `help` for commands, `results` for run statistics, `watch` for live stats, `exit` to leave (Ctrl-D also works).")
+    if args.logs:
+        console.say("logs for this run: %s" % os.path.abspath(args.logs))
     try:
         reply, rtt = link.request({"cmd": "ping"})
         monitor.healthy, monitor.last_rtt, monitor.last_mode, monitor.last_ok = True, rtt, reply.get("mode"), time.time()

@@ -306,5 +306,68 @@ class MonitorTests(unittest.TestCase):
 		self.assertIn("loss 0%", console.text)
 
 
+class RunStatsTests(unittest.TestCase):
+	"""`results` reads the vm1 and vm2 logs of the run."""
+
+	def write_logs(self, folder: str) -> None:
+		import json
+		client = [
+			{"event": "sent", "run": "udp-1", "proto": "udp", "seq": 0, "sent_at": 100.0},
+			{"event": "sent", "run": "udp-1", "proto": "udp", "seq": 1, "sent_at": 100.2},
+			{"event": "sent", "run": "udp-1", "proto": "udp", "seq": 2, "sent_at": 100.4},
+			{"event": "sent", "run": "udp-1", "proto": "udp", "seq": 3, "sent_at": 100.6},
+			{"event": "report", "run": "udp-1", "proto": "udp", "seq": 0, "verdict": "GOOD"},
+			{"event": "report", "run": "udp-1", "proto": "udp", "seq": 1, "verdict": "BAD"},
+			{"event": "no_report", "run": "udp-1", "proto": "udp", "seq": 2},
+			{"event": "report", "run": "udp-1", "proto": "udp", "seq": 2, "verdict": "GOOD"},  # late: first verdict stands
+			{"event": "sent", "run": "tcp-1", "proto": "tcp", "seq": 0, "sent_at": 100.0},
+			{"event": "send_error", "run": "tcp-1", "proto": "tcp", "error": "Connection reset by peer"},
+		]
+		server = [
+			{"event": "recv", "run": "udp-1", "seq": 0, "verdict": "GOOD", "sent_at": 100.0, "recv_at": 100.010},
+			{"event": "recv", "run": "udp-1", "seq": 3, "verdict": "GOOD", "sent_at": 100.6, "recv_at": 100.630},
+			{"event": "recv", "run": "udp-1", "seq": 1, "verdict": "BAD", "sent_at": 100.2, "recv_at": 105.0},
+		]
+		for name, rows in (("client.jsonl", client), ("server.jsonl", server)):
+			with open(Path(folder) / name, "w") as f:
+				f.write("".join(json.dumps(r) + "\n" for r in rows) + '{"partial')
+
+	def test_counts_delay_and_jitter_per_run(self) -> None:
+		with tempfile.TemporaryDirectory() as folder:
+			self.write_logs(folder)
+			rows = {r["run"]: r for r in cli.run_stats(folder)}
+		udp, tcp = rows["udp-1"], rows["tcp-1"]
+		self.assertEqual((udp["sent"], udp["good"], udp["bad"], udp["no_report"], udp["waiting"]), (4, 1, 1, 1, 1))
+		self.assertAlmostEqual(udp["delay_ms"], 20.0, places=3)   # intact only: 10 and 30 ms
+		self.assertAlmostEqual(udp["jitter_ms"], 20.0, places=3)
+		self.assertEqual((tcp["sent"], tcp["waiting"], tcp["error"]), (1, 1, "Connection reset by peer"))
+		self.assertIsNone(tcp["delay_ms"])
+
+	def test_results_and_logs_commands(self) -> None:
+		with tempfile.TemporaryDirectory() as folder:
+			self.write_logs(folder)
+			router = FakeRouter()
+			try:
+				console = Capture()
+				args = cli.parse_args(["--host", "127.0.0.1", "--port", str(router.port), "--logs", folder])
+				session = cli.Session(args, console, cli.RouterLink("127.0.0.1", router.port))
+				self.assertEqual(session.execute("logs"), 0)
+				self.assertEqual(session.execute("results"), 0)
+				text = console.text
+			finally:
+				router.stop()
+		self.assertIn("client.jsonl", text)
+		self.assertIn("analysis/compare.py", text)
+		self.assertIn("udp-1", text)
+		self.assertIn("Connection reset by peer", text)
+		self.assertIn("ACK  stats", text)
+
+	def test_results_without_logs_explains(self) -> None:
+		console = Capture()
+		session = cli.Session(cli.parse_args(["--host", "127.0.0.1"]), console, cli.RouterLink("127.0.0.1", 1))
+		self.assertEqual(session.execute("results"), 1)
+		self.assertIn("--logs", console.text)
+
+
 if __name__ == "__main__":
 	unittest.main()
