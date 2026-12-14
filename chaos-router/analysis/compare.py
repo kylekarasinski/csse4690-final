@@ -28,7 +28,29 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-COLORS = {"udp": "#257de0", "tcp": "#f47230"}  # validated categorical slots 1 and 2
+# Validated categorical slots 1-4, assigned in fixed order. TCP runs that name a
+# congestion control algorithm get their own series instead of plain "tcp".
+COLORS = {"udp": "#257de0", "tcp": "#f47230", "cubic": "#f47230", "reno": "#00b894", "bbr": "#f2a600"}
+SERIES_ORDER = ("udp", "tcp", "cubic", "reno", "bbr")
+SERIES_NAME = {"udp": "UDP", "tcp": "TCP", "cubic": "TCP CUBIC", "reno": "TCP Reno", "bbr": "TCP BBR"}
+EXTRA_COLORS = ("#ee7fac", "#7a6ff0", "#8c6d46")  # slots 5+ for any other algorithm
+
+
+def series_of(proto: Any, cc: Any) -> str:
+    return str(cc) if proto == "tcp" and cc else str(proto)
+
+
+def ordered_series(names: Any) -> list[str]:
+    names = set(names)
+    return [n for n in SERIES_ORDER if n in names] + sorted(names - set(SERIES_ORDER))
+
+
+def color_of(series: str) -> str:
+    if series in COLORS:
+        return COLORS[series]
+    extras = sorted(k for k in COLORS if k not in SERIES_ORDER)
+    COLORS[series] = EXTRA_COLORS[len(extras) % len(EXTRA_COLORS)]
+    return COLORS[series]
 INK, INK2, GRID = "#1f1f1f", "#6b6b6b", "#e6e6e6"
 # Seconds after a run's last send during which a stray server copy still counts as that run's
 # (covers in-flight, delayed and stalled packets; the client waits 3 s for reports by default).
@@ -70,18 +92,24 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
     runs: dict[str, dict[str, Any]] = {}
     sent: dict[tuple[str, int], float] = {}
     by_sent_at: dict[float, tuple[str, int]] = {}
+    sent_bytes: dict[tuple[str, int], int] = {}
     verdict: dict[tuple[str, int], str] = {}
     for r in client:
         run = r.get("run")
         if run is None:
             continue
-        info = runs.setdefault(run, {"run": run, "proto": r.get("proto"), "label": r.get("label", "")})
+        info = runs.setdefault(run, {"run": run, "proto": r.get("proto"), "label": r.get("label", ""), "cc": r.get("cc")})
         ev, seq = r.get("event"), r.get("seq")
         if ev == "start":
             info["start"] = r.get("at")
+            info["rate"] = r.get("rate")
+            if r.get("cc_in_use"):
+                info["cc"] = r["cc_in_use"]  # what the kernel actually used
         elif ev == "sent":
             sent[(run, seq)] = r["sent_at"]
             by_sent_at[float(r["sent_at"])] = (run, seq)
+            if isinstance(r.get("bytes"), int):
+                sent_bytes[(run, seq)] = r["bytes"]
         elif ev in ("report", "no_report") and (run, seq) not in verdict:
             verdict[(run, seq)] = r.get("verdict") if ev == "report" else "NO REPORT"
 
@@ -200,7 +228,8 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
             d = (first_good[key] - sent[key]) * 1000 if key in first_good else None
             acts = actions.get(key, [])
             row = {
-                "run": run, "proto": info["proto"], "label": info["label"], "seq": seq,
+                "run": run, "proto": info["proto"], "series": series_of(info["proto"], info.get("cc")),
+                "label": info["label"], "seq": seq,
                 "sent_at": sent[key], "recv_at": first_good.get(key), "delay_ms": round(d, 3) if d is not None else None,
                 "copies_received": copies.get(key, 0), "bad_copies": bad_seen.get(key, 0),
                 "client_verdict": verdict.get(key), "router_actions": "|".join(acts),
@@ -251,8 +280,15 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
         received = sum(1 for s in seqs if (run, s) in first_good)
         vc = [verdict.get((run, s)) for s in seqs]
         all_acts = [a for s in seqs for a in actions.get((run, s), [])]
+        # Goodput: bytes of intact messages delivered, over first send to last intact arrival.
+        good_seqs = [s for s in seqs if (run, s) in first_good]
+        duration = (max(first_good[(run, s)] for s in good_seqs) - min(sent[(run, s)] for s in seqs)) if good_seqs else None
+        good_bytes = sum(sent_bytes.get((run, s), 0) for s in good_seqs)
+        goodput = round(good_bytes * 8 / duration / 1e6, 3) if duration and good_bytes else None
         summaries.append({
-            "run": run, "proto": info["proto"], "label": info["label"], "sent": n,
+            "run": run, "proto": info["proto"], "cc": info.get("cc"), "series": series_of(info["proto"], info.get("cc")),
+            "label": info["label"], "rate": info.get("rate"), "sent": n,
+            "duration_s": round(duration, 3) if duration else None, "goodput_mbps": goodput,
             "received_intact": received, "loss_pct": pct(n - received, n),
             "bad_copies": sum(bad_seen.get((run, s), 0) for s in seqs),
             "duplicates": sum(max(0, copies.get((run, s), 0) - 1) for s in seqs),
@@ -312,32 +348,39 @@ def plot(summaries: list[dict], messages: list[dict], out: Path) -> list[Path]:
     for s in summaries:
         parsed = parse_label(s["label"] or "")
         if parsed:
-            groups[parsed[0]][s["proto"]].append((parsed[1], s))
-    metrics = [("loss_pct", "Lost messages (%)"), ("delay_mean_ms", "Mean delay (ms)"),
-               ("jitter_ms", "Jitter (ms)"), ("reordered_pct", "Reordered (%)")]
+            groups[parsed[0]][s["series"]].append((parsed[1], s))
+    metrics = [("goodput_mbps", "Goodput (Mbit/s)"), ("loss_pct", "Lost messages (%)"),
+               ("delay_mean_ms", "Mean delay (ms)"), ("jitter_ms", "Jitter (ms)"),
+               ("reordered_pct", "Reordered (%)")]
     for name, by_proto in groups.items():
         if max(len({x for x, _ in pts}) for pts in by_proto.values()) < 2:
             continue
         # Leave out a metric that is zero for every run (e.g. reordering under pure loss).
+        # Goodput only means something for bulk runs (--rate 0); paced runs just echo the send rate.
+        bulk = any(s.get("rate") == 0 for pts in by_proto.values() for _, s in pts)
         shown = [(k, t) for k, t in metrics
-                 if any((s[k] or 0) != 0 for pts in by_proto.values() for _, s in pts)]
+                 if (k != "goodput_mbps" or bulk)
+                 and any((s[k] or 0) != 0 for pts in by_proto.values() for _, s in pts)]
         fig, axes = plt.subplots(1, len(shown), figsize=(4 * len(shown), 3.4), constrained_layout=True, squeeze=False)
         axes = axes[0]
         for ax, (key, title) in zip(axes, shown):
-            for proto in ("udp", "tcp"):
-                pts = sorted(by_proto.get(proto, []), key=lambda p: p[0])
+            for series in ordered_series(by_proto):
+                pts = sorted(by_proto.get(series, []), key=lambda p: p[0])
                 xs = [x for x, s in pts if s[key] is not None]
                 ys = [s[key] for x, s in pts if s[key] is not None]
                 if xs:
-                    ax.plot(xs, ys, color=COLORS[proto], linewidth=2, marker="o", markersize=6,
-                            markeredgecolor="white", markeredgewidth=1.5, label=proto.upper())
-                    ax.annotate(proto.upper(), (xs[-1], ys[-1]), xytext=(6, 0), textcoords="offset points",
+                    name_ = SERIES_NAME.get(series, f"TCP {series}")
+                    ax.plot(xs, ys, color=color_of(series), linewidth=2, marker="o", markersize=6,
+                            markeredgecolor="white", markeredgewidth=1.5, label=name_)
+                    ax.annotate(name_, (xs[-1], ys[-1]), xytext=(6, 0), textcoords="offset points",
                                 va="center", fontsize=9, color=INK)
             ax.set_title(title, fontsize=10, color=INK, loc="left")
             ax.set_xlabel(name, fontsize=9, color=INK2)
             style(ax)
         axes[0].legend(frameon=False, fontsize=9)
-        fig.suptitle(f"UDP vs TCP as {name} increases", fontsize=12, color=INK, x=0.01, ha="left")
+        has_cc = any(k not in ("udp", "tcp") for k in by_proto)
+        what = "TCP congestion control" if has_cc and "udp" not in by_proto else "UDP vs TCP"
+        fig.suptitle(f"{what} as {name} increases", fontsize=12, color=INK, x=0.01, ha="left")
         path = out / f"sweep_{name}.png"
         fig.savefig(path, dpi=200)
         plt.close(fig)
@@ -346,21 +389,21 @@ def plot(summaries: list[dict], messages: list[dict], out: Path) -> list[Path]:
     # 2. Per-label delay timeline: delay of each message by seq, UDP and TCP side by side.
     by_label: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     for msg in messages:
-        by_label[msg["label"]][msg["proto"]].append(msg)
+        by_label[msg["label"]][msg.get("series") or msg["proto"]].append(msg)
     for label, by_proto in by_label.items():
-        protos = [p for p in ("udp", "tcp") if p in by_proto]
+        protos = ordered_series(by_proto)
         fig, axes = plt.subplots(1, len(protos), figsize=(6 * len(protos), 3.4), sharey=True,
                                  constrained_layout=True, squeeze=False)
         for ax, proto in zip(axes[0], protos):
             rows = by_proto[proto]
             got = [r for r in rows if r["delay_ms"] is not None]
             lost = [r["seq"] for r in rows if r["delay_ms"] is None]
-            ax.scatter([r["seq"] for r in got], [r["delay_ms"] for r in got], s=12, color=COLORS[proto],
+            ax.scatter([r["seq"] for r in got], [r["delay_ms"] for r in got], s=12, color=color_of(proto),
                        edgecolors="none", label="delivered")
             if lost:
                 ax.scatter(lost, [0] * len(lost), marker="x", s=20, color=INK, linewidths=1, label=f"lost ({len(lost)})")
                 ax.legend(frameon=False, fontsize=8, loc="upper left")
-            ax.set_title(f"{proto.upper()}  ({label})", fontsize=10, color=INK, loc="left")
+            ax.set_title(f"{SERIES_NAME.get(proto, 'TCP ' + proto)}  ({label})", fontsize=10, color=INK, loc="left")
             ax.set_xlabel("message seq", fontsize=9, color=INK2)
             style(ax)
         axes[0][0].set_ylabel("one-way delay (ms)", fontsize=9, color=INK2)
@@ -388,7 +431,7 @@ def main() -> int:
     write_csv(out / "messages.csv", messages)
     write_csv(out / "mismatches.csv", mismatches)
 
-    cols = ["label", "proto", "sent", "loss_pct", "delay_mean_ms", "delay_p95_ms", "good", "no_report", "router_dropped_packets", "tcp_retransmitted_segments", "tcp_split_messages"]
+    cols = ["label", "series", "sent", "loss_pct", "delay_mean_ms", "delay_p95_ms", "good", "no_report", "router_dropped_packets", "tcp_retransmitted_segments", "tcp_split_messages"]
     print("  ".join(f"{c:>14}" for c in cols))
     for s in sorted(summaries, key=lambda s: (s["label"], s["proto"])):
         print("  ".join(f"{str(s[c]):>14}" for c in cols))

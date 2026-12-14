@@ -42,6 +42,9 @@ class Client:
 
     def log(self, record: dict[str, Any]) -> None:
         record = {"run": self.run, "proto": self.a.proto, "label": self.a.label, **record}
+        cc = getattr(self.a, "cc", None)
+        if cc:
+            record["cc"] = cc
         if self.log_path:
             with self.lock, self.log_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(record, sort_keys=True) + "\n")
@@ -103,8 +106,21 @@ class Client:
         self.summary_ready.clear()
         self.summary = None
 
+        cc = getattr(a, "cc", None)  # optional: tests and older callers may not set it
         if a.proto == "tcp":
-            data = socket.create_connection((a.server, a.tcp_port), timeout=5)
+            data = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if cc:
+                # Linux only. Set before connect() so the whole connection uses it.
+                try:
+                    data.setsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, cc.encode())
+                except (AttributeError, OSError) as exc:
+                    raise SystemExit(f"cannot use congestion control {cc!r}: {exc}. "
+                                     "Check: sysctl net.ipv4.tcp_available_congestion_control "
+                                     "(for bbr: sudo modprobe tcp_bbr)")
+            data.settimeout(5)
+            data.connect((a.server, a.tcp_port))
+            in_use = data.getsockopt(socket.IPPROTO_TCP, socket.TCP_CONGESTION, 16).split(b"\0")[0].decode() \
+                if hasattr(socket, "TCP_CONGESTION") else None
             data.settimeout(None)
             # One message per segment where possible, so router log lines map to seqs.
             data.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -114,20 +130,23 @@ class Client:
             send = lambda payload: data.sendto(payload, (a.server, a.udp_port))
 
         self.say(f"run {self.run}: {a.count} {a.proto.upper()} messages to {a.server} at {a.rate}/s")
-        self.log({"event": "start", "at": time.time(), "count": a.count, "rate": a.rate, "server": a.server})
+        self.log({"event": "start", "at": time.time(), "count": a.count, "rate": a.rate, "server": a.server,
+                  "body_size": getattr(a, "body_size", None), "cc_in_use": in_use if a.proto == "tcp" else None})
         body_pad = "x" * max(0, a.body_size)
-        interval = 1 / a.rate
+        interval = 1 / a.rate if a.rate > 0 else 0.0  # --rate 0: send as fast as the socket allows
         next_send = time.monotonic()
         try:
             for seq in range(a.count):
                 msg = m.make_message(self.run, a.proto, seq, f"msg {seq} {body_pad}")
                 with self.lock:
                     self.pending[seq] = msg["sent_at"] + a.timeout
-                send(m.encode(msg))
-                self.log({"event": "sent", "seq": seq, "sent_at": msg["sent_at"], "hash": msg["hash"]})
+                payload = m.encode(msg)
+                send(payload)
+                self.log({"event": "sent", "seq": seq, "sent_at": msg["sent_at"], "hash": msg["hash"], "bytes": len(payload)})
                 self.expire()
-                next_send += interval
-                time.sleep(max(0.0, next_send - time.monotonic()))
+                if interval:
+                    next_send += interval
+                    time.sleep(max(0.0, next_send - time.monotonic()))
         except OSError as exc:  # TCP reset or unreachable
             self.say(f"data connection error: {exc}")
             self.log({"event": "send_error", "error": str(exc), "at": time.time()})
@@ -161,7 +180,8 @@ def main() -> int:
     p.add_argument("--report-server", default=None, help="vm2 management address (default: --server)")
     p.add_argument("--report-port", type=int, default=m.REPORT_PORT)
     p.add_argument("--count", type=int, default=100)
-    p.add_argument("--rate", type=float, default=20, help="messages per second")
+    p.add_argument("--rate", type=float, default=20, help="messages per second (0 = as fast as possible, for bulk tests)")
+    p.add_argument("--cc", default=None, help="TCP congestion control, e.g. cubic, reno, bbr (Linux only)")
     p.add_argument("--timeout", type=float, default=3.0, help="seconds before NO REPORT")
     p.add_argument("--body-size", type=int, default=32, help="padding bytes per message")
     p.add_argument("--label", default="baseline", help="experiment label, e.g. loss=10")

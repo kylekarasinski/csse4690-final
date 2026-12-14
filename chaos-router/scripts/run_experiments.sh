@@ -13,6 +13,17 @@
 # Examples:
 #   sudo SETTING=delay VALUES="0 50 100 200" ./scripts/run_experiments.sh
 #   sudo SETTING=jitter VALUES="0 20 50" BASE='{"cmd":"delay","value":100}' ./scripts/run_experiments.sh
+#
+# TCP congestion control comparison (bulk transfer through a rate-limited link):
+#   CCS="cubic reno bbr"   one TCP run per algorithm instead of the plain udp/tcp pair
+#   WITH_UDP=1             also run UDP in the same sweep
+#   RATE=0                 send as fast as the socket allows (bulk); goodput is then graphed
+#   BODY=1000              padding bytes per message (default 32)
+#   RATE_LIMIT=5mbit       tc token-bucket cap on the router's link to the server, so the
+#                          bottleneck is a known link and not the Python router
+#   TIMEOUT=10             seconds before NO REPORT (bulk runs queue up, default 3)
+#   sudo CCS="cubic reno bbr" RATE=0 COUNT=2000 BODY=1000 RATE_LIMIT=5mbit TIMEOUT=10 \
+#        VALUES="0 1 2 5 10" ./scripts/run_experiments.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,6 +33,11 @@ SETTING="${SETTING:-loss}"
 VALUES="${VALUES:-0 5 10 20 30}"
 COUNT="${COUNT:-200}"
 RATE="${RATE:-20}"
+BODY="${BODY:-32}"
+TIMEOUT="${TIMEOUT:-3}"
+CCS="${CCS:-}"
+WITH_UDP="${WITH_UDP:-0}"
+RATE_LIMIT="${RATE_LIMIT:-}"
 DEFAULT_BASE='{"cmd":"pass"}'
 BASE="${BASE:-${DEFAULT_BASE}}"
 OUT="${OUT:-${ROUTER_DIR}/results/$(date +%Y%m%d-%H%M%S)-${SETTING}}"
@@ -55,6 +71,31 @@ fi
 "${PYTHON}" -c 'from netfilterqueue import NetfilterQueue' || { echo "NetfilterQueue missing in ${PYTHON}" >&2; exit 1; }
 mkdir -p "${OUT}"
 
+if [[ -n "${RATE_LIMIT}" ]] && ! command -v tc >/dev/null 2>&1; then
+	echo "RATE_LIMIT needs the tc command (Fedora: sudo dnf install iproute-tc; Arch: iproute2)." >&2
+	exit 1
+fi
+
+# Runs in each step: "udp tcp" by default, or one TCP run per congestion control algorithm.
+if [[ -n "${CCS}" ]]; then
+	if [[ " ${CCS} " == *" bbr "* ]]; then
+		modprobe tcp_bbr 2>/dev/null || true
+	fi
+	AVAILABLE="$(sysctl -n net.ipv4.tcp_available_congestion_control)"
+	for cc in ${CCS}; do
+		if [[ " ${AVAILABLE} " != *" ${cc} "* ]]; then
+			echo "TCP congestion control '${cc}' is not available (have: ${AVAILABLE})." >&2
+			echo "Try: sudo modprobe tcp_${cc}" >&2
+			exit 1
+		fi
+	done
+	RUNS=""
+	[[ "${WITH_UDP}" == "1" ]] && RUNS="udp"
+	for cc in ${CCS}; do RUNS="${RUNS} tcp:${cc}"; done
+else
+	RUNS="udp tcp"
+fi
+
 # ---- topology (same layout as test_namespaces.sh) ----
 for ns in "${CLIENT_NS}" "${ROUTER_NS}" "${SERVER_NS}"; do ip netns add "${ns}"; done
 ip link add "${CLIENT_VETH}" type veth peer name "${ROUTER_LEFT_VETH}"
@@ -85,6 +126,13 @@ ip netns exec "${ROUTER_NS}" sysctl -q -w net.ipv4.ip_forward=1
 # This ACCEPT rule sits above the NFQUEUE rule so reports are never chaos-controlled.
 ip netns exec "${ROUTER_NS}" iptables -A FORWARD -p tcp --dport "${REPORT_PORT}" -j ACCEPT
 ip netns exec "${ROUTER_NS}" iptables -A FORWARD -s 10.0.1.2 -d 10.0.2.2 -j NFQUEUE --queue-num 0 --queue-bypass
+if [[ -n "${RATE_LIMIT}" ]]; then
+	# Token bucket on the router's egress toward the server: a fixed bottleneck link.
+	# NFQUEUE runs in the FORWARD hook, before this queue, so drops happen first.
+	ip netns exec "${ROUTER_NS}" tc qdisc add dev "${ROUTER_RIGHT_VETH}" root tbf \
+		rate "${RATE_LIMIT}" burst 32kbit latency 100ms
+	echo "bottleneck: ${RATE_LIMIT} on the router-to-server link"
+fi
 
 # ---- start router and server ----
 ip netns exec "${ROUTER_NS}" "${PYTHON}" "${ROUTER_DIR}/chaos.py" --log "${OUT}/router.jsonl" >"${OUT}/router.out" 2>&1 &
@@ -112,14 +160,20 @@ PY
 
 # ---- sweep ----
 for value in ${VALUES}; do
-	for proto in udp tcp; do
-		echo "=== ${SETTING}=${value} ${proto} ==="
+	for spec in ${RUNS}; do
+		proto="${spec%%:*}"
+		cc_args=()
+		if [[ "${spec}" == *:* ]]; then
+			cc_args=(--cc "${spec#*:}")
+		fi
+		echo "=== ${SETTING}=${value} ${spec} ==="
 		control '{"cmd":"pass"}'
 		[[ "${BASE}" == "${DEFAULT_BASE}" ]] || control "${BASE}"
 		control "{\"cmd\":\"${SETTING}\",\"value\":${value}}"
 		ip netns exec "${CLIENT_NS}" "${PYTHON}" "${ROUTER_DIR}/apps/client.py" \
-			--proto "${proto}" --server 10.0.2.2 --count "${COUNT}" --rate "${RATE}" \
-			--label "${SETTING}=${value}" --log "${OUT}/client.jsonl" --quiet || echo "client run failed (${proto} ${SETTING}=${value})" >&2
+			--proto "${proto}" "${cc_args[@]}" --server 10.0.2.2 --count "${COUNT}" --rate "${RATE}" \
+			--body-size "${BODY}" --timeout "${TIMEOUT}" \
+			--label "${SETTING}=${value}" --log "${OUT}/client.jsonl" --quiet || echo "client run failed (${spec} ${SETTING}=${value})" >&2
 	done
 done
 control '{"cmd":"pass"}'
