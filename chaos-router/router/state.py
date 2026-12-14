@@ -11,7 +11,7 @@ from .corrupt import MODES as CORRUPT_MODES
 from .effects import DEFAULTS, EFFECT_KEYS, FRACTION_KEYS, INTEGER_MINIMUMS, decide, link_schedule, should_corrupt, should_reorder
 
 # The only valid counter names.
-_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "stalled", "throttled", "corrupted")
+_COUNTERS = ("seen", "passed", "dropped", "delayed", "reordered", "stalled", "throttled", "corrupted", "reset")
 DEFAULT_MAX_HELD_PACKETS = 256
 
 
@@ -47,6 +47,8 @@ class RouterState:
         self._corrupt_mode = "flip"
         self._rewrite_old = b""
         self._rewrite_new = b""
+        # One-shot TCP reset: the next matching TCP packet ends its connection.
+        self._reset_armed = False
         # time.monotonic() value when the current stall ends; 0 means no stall.
         self._stall_until = 0.0
         # time.monotonic() value when the simulated capped link is next free.
@@ -169,6 +171,8 @@ class RouterState:
         with self._lock:
             if self._intercept:
                 return "intercept"
+            if self._reset_armed:
+                return "reset"
             if self._stall_until > time.monotonic():
                 return "stall"
             if self._drop_remaining > 0 or self._drop_until > time.monotonic():
@@ -239,6 +243,25 @@ class RouterState:
         """End any stall early. Packets already held are released by the caller."""
         with self._lock:
             self._stall_until = 0.0
+
+    def arm_reset(self) -> None:
+        """Reset the connection of the next matching TCP packet."""
+        with self._lock:
+            self._reset_armed = True
+
+    def reset_armed(self) -> bool:
+        with self._lock:
+            return self._reset_armed
+
+    def consume_reset(self) -> bool:
+        """Disarm and return True if a reset was armed (only one packet takes it)."""
+        with self._lock:
+            armed, self._reset_armed = self._reset_armed, False
+            return armed
+
+    def clear_reset(self) -> None:
+        with self._lock:
+            self._reset_armed = False
 
     def clear_drop(self) -> None:
         with self._lock:

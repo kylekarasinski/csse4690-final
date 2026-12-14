@@ -89,6 +89,29 @@ default `fix` to recompute it. Held packets are capped at 256 by default;
 `pass` restores pass mode and releases held packets; `quit` also stops the
 router. `SIGINT`/`SIGTERM` release held and delayed packets.
 
+Effect commands (percentages are 0 to 100; all apply only to packets that
+match the current filter):
+
+```json
+{"cmd":"reorder","value":20}
+{"cmd":"reorder_gap","value":3}
+{"cmd":"corrupt","mode":"flip","value":10}
+{"cmd":"corrupt","mode":"flip-bad","value":10}
+{"cmd":"corrupt","mode":"rewrite","old":"cat","new":"dog","value":50}
+{"cmd":"stall","value":2}
+{"cmd":"bandwidth","value":64}
+{"cmd":"reset"}
+```
+
+`reorder` holds back that share of packets until `reorder_gap` later ones pass.
+`corrupt flip` changes bits and recomputes the checksum, so the app sees wrong
+data; `flip-bad` leaves the checksum wrong, so the receiving OS discards the
+packet. `rewrite` swaps same-length text. `stall` holds every matching packet
+for N seconds, then releases them in order. `bandwidth` caps the rate in kbps
+(0 removes the cap). `reset` is one-shot: the next matching TCP packet is
+dropped and the router sends an RST to both ends, built from that packet's
+sequence and acknowledgment numbers, so the connection ends at once.
+
 ## Test apps and analysis
 
 `apps/server.py` (vm2) receives UDP on 5000 and TCP on 5001, checks each message's

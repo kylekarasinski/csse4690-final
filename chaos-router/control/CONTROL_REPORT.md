@@ -37,7 +37,7 @@ Typed commands are validated before sending, so typos never reach the router.
 | `filter proto=udp port=5000`, `filter clear` | `{"cmd":"filter","proto":"udp","port":5000}` |
 | `stats`, `ping`, `quit` | `{"cmd":"stats"}` and so on |
 
-The router's `router/control.py` currently implements every command above except `reset`. The router answers it with `unknown command`, and the CLI reports that the router build does not implement it yet.
+The router's `router/control.py` implements every command above. A command the router does not know is answered with `unknown command`, and the CLI reports that the router build does not implement it yet.
 
 ## Adding router commands (as the router grows)
 

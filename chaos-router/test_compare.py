@@ -69,5 +69,71 @@ class GarbledRunIdTests(unittest.TestCase):
 		self.assertEqual(sum(m["copies_received"] for m in messages), 0)
 
 
+# ---- copies whose seq was damaged, identified by send time ----
+
+RUN = "udp-120000-abcd"
+SENT_AT = {0: 1797210000.1234567, 1: 1797210000.3234567}
+
+
+def client_log(verdicts):
+	rows = [{"run": RUN, "proto": "udp", "label": "corrupt=50", "event": "start", "at": SENT_AT[0]}]
+	for seq, verdict in verdicts.items():
+		rows.append({"run": RUN, "proto": "udp", "label": "corrupt=50", "event": "sent", "seq": seq, "sent_at": SENT_AT[seq]})
+		if verdict == "NO REPORT":
+			rows.append({"run": RUN, "proto": "udp", "label": "corrupt=50", "event": "no_report", "seq": seq})
+		else:
+			rows.append({"run": RUN, "proto": "udp", "label": "corrupt=50", "event": "report", "seq": seq, "verdict": verdict})
+	return rows
+
+
+def router_log(corrupt_seq=None):
+	rows = []
+	for seq in SENT_AT:
+		row = {"run": RUN, "proto": "udp", "action": "passed", "seqs": [seq], "time": "2026-12-13T12:00:00+00:00"}
+		if seq == corrupt_seq:
+			row["corrupt"] = "flip"
+		rows.append(row)
+	return rows
+
+
+def good_copy(seq):
+	return {"event": "recv", "proto": "udp", "run": RUN, "seq": seq, "sent_at": SENT_AT[seq],
+	        "recv_at": SENT_AT[seq] + 0.002, "hash_ok": True, "verdict": "GOOD"}
+
+
+def analyse_all(client, server, router):
+	with contextlib.redirect_stdout(io.StringIO()):
+		return compare.analyse(client, server, router)
+
+
+class DamagedSeqTests(unittest.TestCase):
+	def test_copy_with_damaged_seq_key_is_identified_by_send_time(self):
+		# The flip turned "seq" into "sdq": the server logged no seq, and its BAD
+		# report could not name the message, so the client timed out.
+		raw = '{"run":"%s","proto":"udp","sdq":1,"sent_at":%r,"body":"msg 1"' % (RUN, SENT_AT[1])
+		damaged = {"event": "recv", "proto": "udp", "run": RUN, "seq": None, "recv_at": SENT_AT[1] + 0.002,
+		           "hash_ok": False, "verdict": "BAD", "reason": "hash mismatch", "raw": raw}
+		summaries, messages, mismatches = analyse_all(client_log({0: "GOOD", 1: "NO REPORT"}), [good_copy(0), damaged], router_log(corrupt_seq=1))
+		self.assertEqual(mismatches, [])
+		row = next(m for m in messages if m["seq"] == 1)
+		self.assertEqual((row["copies_received"], row["bad_copies"]), (1, 1))
+		self.assertEqual(summaries[0]["bad_copies"], 1)
+
+	def test_copy_with_wrong_seq_number_counts_for_its_real_message(self):
+		# The flip turned seq 1 into seq 0: the send time still names seq 1.
+		raw = '{"run":"%s","proto":"udp","seq":0,"sent_at":%r,"body":"msg 1"' % (RUN, SENT_AT[1])
+		damaged = {"event": "recv", "proto": "udp", "run": RUN, "seq": 0, "recv_at": SENT_AT[1] + 0.002,
+		           "hash_ok": False, "verdict": "BAD", "reason": "hash mismatch", "raw": raw}
+		_, messages, mismatches = analyse_all(client_log({0: "GOOD", 1: "NO REPORT"}), [good_copy(0), damaged], router_log(corrupt_seq=1))
+		self.assertEqual(mismatches, [])
+		by_seq = {m["seq"]: m for m in messages}
+		self.assertEqual(by_seq[0]["bad_copies"], 0)
+		self.assertEqual(by_seq[1]["bad_copies"], 1)
+
+	def test_forwarded_packet_that_never_arrives_is_still_flagged(self):
+		_, _, mismatches = analyse_all(client_log({0: "GOOD", 1: "NO REPORT"}), [good_copy(0)], router_log(corrupt_seq=1))
+		self.assertEqual([(m["seq"], m["problem"]) for m in mismatches], [(1, "router forwarded it but server never received it")])
+
+
 if __name__ == "__main__":
 	unittest.main()

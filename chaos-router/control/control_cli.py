@@ -204,7 +204,7 @@ COMMANDS: List[Cmd] = [
     Cmd("corrupt", "corrupt flip|flip-bad [%] | rewrite <old> <new> [%]", "alter this share of matching packets (default 100%)", _corrupt),
     value_cmd("bandwidth", "<kbps>", "cap the link speed (0 = no cap); queued packets wait, a full queue drops", "kbps"),
     Cmd("stall", "stall <seconds>", "hold matching packets for N seconds, then release in order", _stall),
-    no_args("reset", "inject a TCP RST toward both ends of the matching connection"),
+    no_args("reset", "end the next matching TCP connection: drop its next packet, send an RST to both ends"),
     no_args("intercept", "hold matching packets instead of forwarding"),
     Cmd("filter", "filter [proto=udp|tcp] [port=N] | clear", "limit which packets effects apply to", _filter),
     no_args("list", "show held packets"),

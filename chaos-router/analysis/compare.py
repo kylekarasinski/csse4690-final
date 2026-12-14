@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 import statistics
 from collections import defaultdict
 from datetime import datetime
@@ -32,6 +33,9 @@ INK, INK2, GRID = "#1f1f1f", "#6b6b6b", "#e6e6e6"
 # Seconds after a run's last send during which a stray server copy still counts as that run's
 # (covers in-flight, delayed and stalled packets; the client waits 3 s for reports by default).
 RUN_MARGIN_S = 5.0
+# A message's send time, as the server's "raw" field quotes it. The client
+# writes sent_at as a float with this many digits, and it is unique per message.
+SENT_AT_RE = re.compile(r'"sent_at"\s*:\s*(\d{9,}\.\d+)|(\d{10}\.\d{3,})')
 
 
 def read_jsonl(paths: list[str]) -> list[dict[str, Any]]:
@@ -65,6 +69,7 @@ def pct(n: float, d: float) -> float | None:
 def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
     runs: dict[str, dict[str, Any]] = {}
     sent: dict[tuple[str, int], float] = {}
+    by_sent_at: dict[float, tuple[str, int]] = {}
     verdict: dict[tuple[str, int], str] = {}
     for r in client:
         run = r.get("run")
@@ -76,6 +81,7 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
             info["start"] = r.get("at")
         elif ev == "sent":
             sent[(run, seq)] = r["sent_at"]
+            by_sent_at[float(r["sent_at"])] = (run, seq)
         elif ev in ("report", "no_report") and (run, seq) not in verdict:
             verdict[(run, seq)] = r.get("verdict") if ev == "report" else "NO REPORT"
 
@@ -94,14 +100,39 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
         matches = [(start, run) for start, end, run in windows.get(proto, []) if start <= when <= end]
         return max(matches)[1] if matches else None
 
+    def identify(r: dict) -> tuple[str, int] | None:
+        """(run, seq) of a damaged copy, read from the send time in its raw text.
+
+        Corruption can hit the "seq" or "run" text itself, so the server logs no
+        seq or a wrong one. The send time is unique per message, so if it
+        survived it names the message exactly.
+        """
+        for match in SENT_AT_RE.finditer(r.get("raw") or ""):
+            key = by_sent_at.get(float(match.group(1) or match.group(2)))
+            if key is not None:
+                return key
+        return None
+
     arrivals: dict[str, list[tuple[float, int]]] = defaultdict(list)   # run -> (recv_at, seq) intact
     first_good: dict[tuple[str, int], float] = {}
     bad_seen: dict[tuple[str, int], int] = defaultdict(int)
     copies: dict[tuple[str, int], int] = defaultdict(int)
     reattributed = 0
-    garbled_copies: dict[tuple[str, int], int] = defaultdict(int)  # copies that arrived with a bad run id
+    garbled_copies: dict[tuple[str, int], int] = defaultdict(int)  # copies that arrived with a bad run id or seq
+    identified = 0
     for r in server:
-        if r.get("event") != "recv" or r.get("seq") is None:
+        if r.get("event") != "recv":
+            continue
+        if not r.get("hash_ok"):
+            key = identify(r)
+            if key is not None:
+                if key != (r.get("run"), r.get("seq")):
+                    # The server's report quoted the damaged run/seq, so the
+                    # client could not match it to this message.
+                    identified += 1
+                    garbled_copies[key] += 1
+                r = {**r, "run": key[0], "seq": key[1]}
+        if r.get("seq") is None:
             continue
         run = r.get("run")
         if run not in runs and not r.get("hash_ok"):
@@ -122,6 +153,9 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
             first_good.setdefault(key, r["recv_at"])
         else:
             bad_seen[key] += 1
+    if identified:
+        print(f"note: {identified} corrupted server copies had a damaged run or seq; "
+              "identified them by their send time")
     if reattributed:
         print(f"note: {reattributed} corrupted server copies had a missing or garbled run id; "
               "assigned to the run in progress when they arrived")
@@ -197,8 +231,8 @@ def analyse(client: list[dict], server: list[dict], router: list[dict]) -> tuple
             cv = verdict.get(key)
             if cv == "GOOD" and key not in first_good:
                 flag("client got GOOD but server has no intact copy")
-            # If every copy reached the server with a garbled run id, the server's
-            # report carried that id too, so the client could not match it.
+            # If every copy reached the server with a garbled run id or seq, the
+            # server's report carried it too, so the client could not match it.
             # NO REPORT is then expected, not a disagreement between the logs.
             report_lost_to_corruption = delivered and garbled_copies.get(key, 0) == copies.get(key, 0)
             if cv == "NO REPORT" and delivered and not report_lost_to_corruption:

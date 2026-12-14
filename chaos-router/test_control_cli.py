@@ -190,9 +190,11 @@ class SessionTests(unittest.TestCase):
 			self.assertEqual(state.corruption(), ("rewrite", b"cat", b"dog"))
 			self.assertIn("loss 20 -> mode=loss", console.text)
 			self.assertIn("counters", console.text)
-			self.assertEqual(session.execute("reset"), 1)  # router build without reset
+			self.assertEqual(session.execute("reset"), 0)
+			self.assertTrue(state.reset_armed())
+			self.assertEqual(session.execute("send brandnew"), 1)  # a command the router does not have
 			self.assertIn("REJECTED", console.text)
-			self.assertIn("does not implement 'reset'", console.text)
+			self.assertIn("does not implement 'brandnew'", console.text)
 			self.assertEqual(session.execute("show 99"), 1)
 			before = state.stats()["seen"]
 			self.assertEqual(session.execute("loss banana"), 1)  # typo never reaches the router
@@ -246,7 +248,8 @@ class SessionTests(unittest.TestCase):
 			with contextlib.redirect_stdout(io.StringIO()) as out:
 				self.assertEqual(cli.main(base + ["loss", "25"]), 0)
 				self.assertEqual(cli.main(base + ["reorder", "2"]), 0)
-				self.assertEqual(cli.main(base + ["reset"]), 1)  # router build without reset
+				self.assertEqual(cli.main(base + ["reset"]), 0)
+				self.assertEqual(cli.main(base + ["send", "brandnew"]), 1)  # a command the router does not have
 			self.assertIn("ACK", out.getvalue())
 			self.assertEqual(state.settings()["loss"], 0.25)
 		with contextlib.redirect_stdout(io.StringIO()):

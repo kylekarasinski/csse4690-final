@@ -796,6 +796,95 @@ class ChaosRouterTests(unittest.TestCase):
 		self.assertEqual(record["hw_protocol"], 2048)
 		self.assertTrue(record["time"].endswith("+00:00"))
 
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for packet rewrite tests")
+	def test_reset_drops_next_tcp_packet_and_sends_rst_to_both_ends(self) -> None:
+		from scapy.layers.inet import IP, TCP
+
+		state = RouterState()
+		state.arm_reset()
+		self.assertEqual(state.mode(), "reset")
+		sent: list[tuple[str, bytes]] = []
+		udp = FakePacket()
+		tcp = FakePacket()
+		tcp.payload = bytes(IP(src="10.0.1.2", dst="10.0.2.2") / TCP(sport=41000, dport=5001, seq=1000, ack=5000, flags="PA") / b"data")
+		later = FakePacket()
+		later.payload = tcp.payload
+		with tempfile.TemporaryDirectory() as directory:
+			path = Path(directory) / "router.jsonl"
+			callback = make_callback(state, FakeScheduler(), RouterLog(str(path)), inject=lambda dst, raw: sent.append((dst, raw)))
+			callback(udp)    # not TCP: passes, reset stays armed
+			callback(tcp)    # takes the reset
+			callback(later)  # one-shot: passes
+			records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+		self.assertTrue(udp.accepted)
+		self.assertTrue(tcp.dropped)
+		self.assertTrue(later.accepted)
+		self.assertEqual([r["action"] for r in records], ["passed", "reset", "passed"])
+		self.assertEqual(records[1]["rst_sent"], 2)
+		self.assertEqual(state.stats()["reset"], 1)
+		self.assertEqual(state.mode(), "pass")
+
+		to_server, to_client = (IP(raw) for _, raw in sent)
+		self.assertEqual([dst for dst, _ in sent], ["10.0.2.2", "10.0.1.2"])
+		# Toward vm2: same direction as the dropped packet, at the seq vm2 expects next.
+		self.assertEqual((to_server.src, to_server[TCP].sport, to_server[TCP].dport, to_server[TCP].seq), ("10.0.1.2", 41000, 5001, 1000))
+		# Toward vm1: reversed, at the seq vm1 acknowledged.
+		self.assertEqual((to_client.src, to_client[TCP].sport, to_client[TCP].dport, to_client[TCP].seq), ("10.0.2.2", 5001, 41000, 5000))
+		for rst in (to_server, to_client):
+			self.assertEqual(str(rst[TCP].flags), "R")
+			self.assertEqual(len(rst[TCP].payload), 0)
+			# Checksums are valid: rebuilding with them recomputed gives the same bytes.
+			rebuilt = rst.copy()
+			del rebuilt.chksum
+			del rebuilt[TCP].chksum
+			self.assertEqual(bytes(IP(bytes(rebuilt))), bytes(rst))
+
+	@unittest.skipUnless(find_spec("scapy"), "Scapy is required for packet rewrite tests")
+	def test_reset_respects_filter_and_skips_rst_and_bare_syn_ack(self) -> None:
+		from scapy.layers.inet import IP, TCP
+		from router.reset import build_resets
+
+		# An RST is never answered; a SYN has no valid ACK, so only vm2 gets one.
+		self.assertIsNone(build_resets(bytes(IP(src="10.0.1.2", dst="10.0.2.2") / TCP(flags="R"))))
+		syn = build_resets(bytes(IP(src="10.0.1.2", dst="10.0.2.2") / TCP(sport=1, dport=2, seq=7, flags="S")))
+		self.assertEqual([dst for dst, _ in syn], ["10.0.2.2"])
+
+		state = RouterState()
+		state.set_filter("tcp", 5001)
+		state.arm_reset()
+		other_port = FakePacket()
+		other_port.payload = bytes(IP(src="10.0.1.2", dst="10.0.2.2") / TCP(sport=41000, dport=6000, seq=1, ack=1, flags="A"))
+		sent: list = []
+		callback = make_callback(state, FakeScheduler(), RouterLog(None), inject=lambda dst, raw: sent.append(dst))
+		callback(other_port)
+		self.assertTrue(other_port.accepted)
+		self.assertEqual(sent, [])
+		self.assertTrue(state.reset_armed())
+
+	def test_reset_control_command_arms_and_pass_disarms(self) -> None:
+		state = RouterState()
+		server = ControlServer(("127.0.0.1", 0), state, RouterLog(None))
+		thread = threading.Thread(target=server.serve_forever)
+		thread.start()
+		try:
+			with socket.create_connection(server.server_address) as connection:
+				stream = connection.makefile("rwb")
+				replies = []
+				for request in ({"cmd": "reset"}, {"cmd": "stats"}, {"cmd": "pass"}):
+					stream.write((json.dumps(request) + "\n").encode())
+					stream.flush()
+					replies.append(json.loads(stream.readline()))
+		finally:
+			server.shutdown()
+			server.server_close()
+			thread.join()
+
+		self.assertEqual(replies[0], {"ok": True, "mode": "reset", "armed": True})
+		self.assertIn("reset", replies[1]["stats"])
+		self.assertTrue(replies[2]["ok"])
+		self.assertFalse(state.reset_armed())
+
 
 if __name__ == "__main__":
 	unittest.main()

@@ -17,6 +17,7 @@ from .corrupt import apply_corruption, plan_corruption
 from .log import RouterLog
 from .packet import TCPResizeTracker, packet_details
 from .reorder import ReorderBuffer, release
+from .reset import RawInjector, build_resets, send_resets
 from .state import RouterState
 
 
@@ -120,14 +121,19 @@ def _apply_corruption(state: RouterState, packet: Any, corruption: tuple[str, by
 	state.record("corrupted")
 
 
-def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog, tcp_tracker: TCPResizeTracker | None = None, reorder_buffer: ReorderBuffer | None = None, stall_buffer: ReorderBuffer | None = None):
+def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: RouterLog, tcp_tracker: TCPResizeTracker | None = None, reorder_buffer: ReorderBuffer | None = None, stall_buffer: ReorderBuffer | None = None, inject: Any = None):
 	"""Build the per-packet NFQUEUE callback, closed over shared state, scheduler, and log.
 
 	reorder_buffer and stall_buffer are optional: without one, that effect is off.
+	inject(destination, packet_bytes) sends a TCP RST for the reset effect;
+	without it, a raw socket is opened on the first reset.
 	The stall buffer is a second ReorderBuffer used only for its deadlines:
 	every stalled packet shares the stall's end time, so they are released
 	together, in arrival order, by ReorderBuffer.expired().
 	"""
+	if inject is None:
+		inject = RawInjector().send
+
 	def handle(packet: Any) -> None:
 		# "seen" returns this packet's sequence number among all packets seen.
 		seen = state.record("seen")
@@ -152,6 +158,16 @@ def make_callback(state: RouterState, scheduler: PacketScheduler, router_log: Ro
 				packet.drop()
 				state.record("dropped")
 				router_log.write(packet, "dropped", seen=seen)
+				return
+		# Armed reset: the next matching TCP packet is dropped and both ends get
+		# an RST built from its sequence numbers. Other packets pass it by.
+		if matches and state.reset_armed():
+			resets = build_resets(bytes(packet.get_payload()))
+			if resets is not None and state.consume_reset():
+				router_log.write(packet, "reset", seen=seen, extra={"rst_sent": len(resets)})
+				packet.drop()
+				state.record("reset")
+				send_resets(resets, inject)
 				return
 		if matches and state.consume_drop():
 			packet.drop()

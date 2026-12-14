@@ -58,6 +58,11 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 		if command == "intercept":
 			state.set_intercept(True)
 			return {"ok": True, "mode": state.mode()}
+		# {"cmd": "reset"}: the next matching TCP packet is dropped and an RST
+		# is sent to both ends of its connection (see router/reset.py).
+		if command == "reset":
+			state.arm_reset()
+			return {"ok": True, "mode": state.mode(), "armed": True}
 		if command == "filter":
 			protocol = request.get("proto")
 			port = request.get("port")
@@ -135,6 +140,7 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			state.set_intercept(False)
 			state.clear_drop()
 			state.clear_stall()
+			state.clear_reset()
 			self._release_all()
 			self._release_reordered()
 			self._release_stalled()
@@ -212,6 +218,7 @@ class ControlRequestHandler(socketserver.StreamRequestHandler):
 			state.set_intercept(False)
 			state.clear_drop()
 			state.clear_stall()
+			state.clear_reset()
 			released = self._release_all()["released"] + self._release_reordered() + self._release_stalled()
 			return {"ok": True, "mode": "pass", "settings": settings, "released": released}
 		# {"cmd": "stats"}: packet counters plus current settings.
