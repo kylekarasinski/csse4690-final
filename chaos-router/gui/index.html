@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chaos Router control panel</title>
+<style>
+	:root {
+		--bg: #f4f5f7; --card: #ffffff; --ink: #1d2330; --muted: #5d6677; --line: #dfe3ea;
+		--good: #1f9d55; --bad: #d64545; --lost: #e08a00; --wait: #b8bfcc; --accent: #3056d3;
+		--good-bg: #e7f6ee; --bad-bg: #fdecec; --lost-bg: #fff4e0;
+	}
+	* { box-sizing: border-box; }
+	body { margin: 0; font: 16px/1.45 system-ui, -apple-system, "Segoe UI", "Noto Sans", sans-serif; background: var(--bg); color: var(--ink); }
+	header { background: var(--card); border-bottom: 1px solid var(--line); padding: 14px 28px; display: flex; align-items: center; gap: 18px; flex-wrap: wrap; position: sticky; top: 0; z-index: 5; }
+	h1 { font-size: 22px; margin: 0; }
+	h2 { font-size: 19px; margin: 0 0 4px; }
+	.sub { color: var(--muted); font-size: 14px; margin: 0 0 14px; }
+	main { padding: 22px 28px 60px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 22px; }
+	section.card { min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; }
+	.pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; font-weight: 600; font-size: 14px; background: var(--bg); }
+	.dot { width: 11px; height: 11px; border-radius: 50%; background: var(--wait); display: inline-block; }
+	.ok .dot { background: var(--good); } .down .dot { background: var(--bad); }
+	.grow { flex: 1; }
+	.active { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 14px; }
+	.chip { background: #eef2ff; color: #23389b; border-radius: 999px; padding: 4px 11px; font-weight: 600; }
+	.chip.calm { background: var(--good-bg); color: #14683a; }
+	button { font: inherit; cursor: pointer; border-radius: 9px; border: 1px solid var(--line); background: var(--card); padding: 8px 14px; font-weight: 600; color: var(--ink); }
+	button:hover { border-color: #b9c1cf; }
+	button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+	button.normal { background: var(--good); border-color: var(--good); color: #fff; font-size: 17px; padding: 10px 20px; }
+	button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+	button:disabled { opacity: .45; cursor: not-allowed; }
+
+	.streams { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; }
+	.stream { border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+	.stream h3 { margin: 0; font-size: 18px; }
+	.stream .what { color: var(--muted); font-size: 14px; margin: 2px 0 12px; }
+	.nums { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+	.num { border-radius: 10px; padding: 10px 12px; }
+	.num b { display: block; font-size: 30px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+	.num span { font-size: 13px; font-weight: 600; }
+	.num.good { background: var(--good-bg); color: #14683a; } .num.bad { background: var(--bad-bg); color: #9b2323; }
+	.num.lost { background: var(--lost-bg); color: #8a5300; } .num.wait { background: var(--bg); color: var(--muted); }
+	.strip { display: flex; gap: 3px; margin: 14px 0 6px; height: 22px; align-items: stretch; }
+	.strip i { flex: 1; border-radius: 3px; background: var(--wait); }
+	.strip i.GOOD { background: var(--good); } .strip i.BAD { background: var(--bad); } .strip i.LOST { background: var(--lost); }
+	.legend { font-size: 13px; color: var(--muted); display: flex; gap: 14px; flex-wrap: wrap; }
+	.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+	.timing { margin-top: 10px; font-size: 15px; }
+	.say { margin-top: 8px; font-size: 15px; font-weight: 600; }
+	.err { color: var(--bad); font-weight: 600; }
+
+	.target { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+	.target label { border: 1px solid var(--line); border-radius: 9px; padding: 8px 14px; cursor: pointer; font-weight: 600; }
+	.target input { margin-right: 6px; }
+	.target label:has(input:checked) { border-color: var(--accent); background: #eef2ff; }
+	.effects { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 14px; }
+	.effect { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; }
+	.effect h4 { margin: 0; font-size: 16px; }
+	.effect p { margin: 0; color: var(--muted); font-size: 14px; flex: 1; }
+	.effect .row { display: flex; gap: 10px; align-items: center; }
+	.effect input[type=range] { flex: 1; }
+	.effect output { min-width: 78px; text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+	.effect input[type=number] { width: 80px; font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; }
+
+	.two { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 22px; }
+	table { width: 100%; border-collapse: collapse; font-size: 14px; }
+	td, th { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+	th { color: var(--muted); font-weight: 600; }
+	code, .mono { font-family: ui-monospace, "Noto Sans Mono", monospace; font-size: 13px; }
+	.activity { max-height: 300px; overflow: auto; font-size: 14px; }
+	.activity div { padding: 6px 0; border-bottom: 1px solid var(--line); }
+	.activity .t { color: var(--muted); font-variant-numeric: tabular-nums; margin-right: 8px; }
+	.counters { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; }
+	.counters div { background: var(--bg); border-radius: 8px; padding: 8px 10px; font-size: 13px; color: var(--muted); }
+	.counters b { display: block; font-size: 20px; color: var(--ink); font-variant-numeric: tabular-nums; }
+	.cmd { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+	.cmd code { min-width: 0; background: var(--bg); padding: 8px 10px; border-radius: 8px; flex: 1; overflow-x: auto; white-space: nowrap; }
+	.empty { color: var(--muted); font-size: 14px; }
+	@media (max-width: 900px) { .streams, .two { grid-template-columns: minmax(0, 1fr); } }
+</style>
+</head>
+<body>
+<header>
+	<h1>Chaos Router</h1>
+	<div class="active grow" id="active"></div>
+	<button class="normal" id="normal" title="Turn every effect off and let all traffic through">Back to normal</button>
+</header>
+
+<main>
+	<section class="card">
+		<h2>What is happening to the messages</h2>
+		<p class="sub">Computer 1 sends 5 small messages a second, over two kinds of connection, through the router to computer 2. Computer 2 checks each message's fingerprint and reports back whether it arrived intact.</p>
+		<div class="streams">
+			<div class="stream" id="udp"></div>
+			<div class="stream" id="tcp"></div>
+		</div>
+		<div class="legend" style="margin-top:12px">
+			<span><i style="background:var(--good)"></i>Arrived intact</span>
+			<span><i style="background:var(--bad)"></i>Arrived damaged</span>
+			<span><i style="background:var(--lost)"></i>Never arrived</span>
+			<span>Each bar is one message, newest on the right.</span>
+		</div>
+	</section>
+
+	<section class="card">
+		<h2>Cause trouble on the network</h2>
+		<p class="sub">Pick which messages to affect, then press a button. Effects add up until you press <b>Back to normal</b>. The choice of messages applies to every effect that is switched on.</p>
+		<div class="target">
+			<b>Affect:</b>
+			<label><input type="radio" name="target" value="both" checked>All messages</label>
+			<label><input type="radio" name="target" value="udp">UDP only</label>
+			<label><input type="radio" name="target" value="tcp">TCP only</label>
+		</div>
+		<div class="effects">
+			<div class="effect">
+				<h4>Lose messages at random</h4>
+				<p>Each packet has this chance of being thrown away, like a bad Wi-Fi signal.</p>
+				<div class="row"><input type="range" id="loss" min="0" max="50" value="20"><output for="loss"></output></div>
+				<button class="primary" data-run="loss">Apply</button>
+			</div>
+			<div class="effect">
+				<h4>Drop the next few packets</h4>
+				<p>Throw away exactly this many packets, then carry on as before.</p>
+				<div class="row"><input type="number" id="dropn" min="1" max="50" value="5"><span>packets</span></div>
+				<button class="primary" data-run="drop">Drop them</button>
+			</div>
+			<div class="effect">
+				<h4>Slow everything down</h4>
+				<p>Hold every packet for this long before passing it on, like a satellite link.</p>
+				<div class="row"><input type="range" id="delay" min="0" max="3000" step="100" value="1000"><output for="delay"></output></div>
+				<button class="primary" data-run="delay">Apply</button>
+			</div>
+			<div class="effect">
+				<h4>Make the delay uneven</h4>
+				<p>Add a random extra wait to each packet, so they arrive unevenly and can overtake each other.</p>
+				<div class="row"><input type="range" id="jitter" min="0" max="1000" step="50" value="300"><output for="jitter"></output></div>
+				<button class="primary" data-run="jitter">Apply</button>
+			</div>
+			<div class="effect">
+				<h4>Shuffle the order</h4>
+				<p>Hold back this share of packets so the ones behind them arrive first.</p>
+				<div class="row"><input type="range" id="reorder" min="0" max="50" value="20"><output for="reorder"></output></div>
+				<button class="primary" data-run="reorder">Apply</button>
+			</div>
+			<div class="effect">
+				<h4>Damage messages, sneakily</h4>
+				<p>Change a bit of the content and fix up the checksum, so the computer does not notice. Only the fingerprint check catches it.</p>
+				<div class="row"><input type="range" id="flip" min="0" max="100" step="5" value="30"><output for="flip"></output></div>
+				<button class="primary" data-run="flip">Apply</button>
+			</div>
+			<div class="effect">
+				<h4>Damage messages, obviously</h4>
+				<p>Change a bit of the content but leave the checksum wrong, so the receiving computer throws the packet away.</p>
+				<div class="row"><input type="range" id="flipbad" min="0" max="100" step="5" value="30"><output for="flipbad"></output></div>
+				<button class="primary" data-run="flipbad">Apply</button>
+			</div>
+			<div class="effect">
+				<h4>Limit the speed</h4>
+				<p>Squeeze the link down to this speed. Packets queue up; if the queue overflows, they are lost.</p>
+				<div class="row"><select id="bandwidth" style="flex:1;font:inherit;padding:6px;border-radius:8px;border:1px solid var(--line)">
+					<option value="0">No limit</option><option value="8">8 kbit/s (very slow)</option><option value="32">32 kbit/s</option><option value="128">128 kbit/s</option><option value="1000">1 Mbit/s</option>
+				</select></div>
+				<button class="primary" data-run="bandwidth">Apply</button>
+			</div>
+			<div class="effect">
+				<h4>Freeze for a few seconds</h4>
+				<p>Hold every packet for this many seconds, then let them all through in order.</p>
+				<div class="row"><input type="number" id="stall" min="1" max="30" value="3"><span>seconds</span></div>
+				<button class="primary" data-run="stall">Freeze</button>
+			</div>
+			<div class="effect">
+				<h4>Hold packets to inspect them</h4>
+				<p>Stop packets at the router. They wait there until you release or discard them below.</p>
+				<div class="row"><button class="primary grow" data-run="intercept">Start holding</button><button class="grow" data-run="releaseall">Release all</button></div>
+			</div>
+			<div class="effect">
+				<h4>Cut the TCP connection</h4>
+				<p>Tell both computers the connection was closed. TCP cannot recover that connection: its messages stop until computer 1 opens a new one a few seconds later.</p>
+				<button class="danger" data-run="reset">Cut it</button>
+			</div>
+		</div>
+		<div id="heldbox" style="margin-top:16px"></div>
+	</section>
+
+	<div class="two">
+		<section class="card">
+			<h2>What you did</h2>
+			<p class="sub">Every button sends a command to the router; the router confirms each one.</p>
+			<div class="activity" id="activity"><div class="empty">Nothing yet.</div></div>
+		</section>
+		<section class="card">
+			<h2>Router counters</h2>
+			<p class="sub">Every packet the router has handled since it started.</p>
+			<div class="counters" id="counters"></div>
+		</section>
+	</div>
+
+	<section class="card">
+		<h2>Where the records of this run are kept</h2>
+		<p class="sub">Every message and every router decision is written to these files, for checking afterwards.</p>
+		<div id="logs"></div>
+	</section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+let target = "both";
+let targetSet = null;  // what this page last told the router
+let lastState = null;
+
+const STREAMS = {
+	udp: {title: "UDP messages", what: "Like a live video call: nothing is re-sent, so anything lost is simply gone."},
+	tcp: {title: "TCP messages", what: "Like a file download: lost packets are re-sent, so data arrives late instead of not at all."},
+};
+const units = {loss: "%", delay: " ms", jitter: " ms", reorder: "%", flip: "%", flipbad: "%"};
+for (const id of Object.keys(units)) {
+	const input = $(id), out = document.querySelector(`output[for=${id}]`);
+	const show = () => out.textContent = input.value === "0" ? "off" : input.value + units[id];
+	input.addEventListener("input", show); show();
+}
+document.querySelectorAll("input[name=target]").forEach((r) => r.addEventListener("change", () => target = r.value));
+
+function filterLine() {
+	return {both: "filter clear", udp: "filter proto=udp port=5000", tcp: "filter proto=tcp port=5001"}[target];
+}
+const whom = () => ({both: "all messages", udp: "UDP messages", tcp: "TCP messages"}[target]);
+
+const ACTIONS = {
+	loss: () => [`loss ${$("loss").value}`, $("loss").value === "0" ? "Stop losing messages" : `Lose ${$("loss").value}% of ${whom()}`],
+	drop: () => [`drop ${$("dropn").value}`, `Drop the next ${$("dropn").value} packets of ${whom()}`],
+	delay: () => [`delay ${$("delay").value}`, $("delay").value === "0" ? "Remove the delay" : `Delay ${whom()} by ${$("delay").value} ms`],
+	jitter: () => [`jitter ${$("jitter").value}`, $("jitter").value === "0" ? "Make the delay even again" : `Add up to ${$("jitter").value} ms of random extra delay to ${whom()}`],
+	reorder: () => [`reorder ${$("reorder").value}`, $("reorder").value === "0" ? "Stop shuffling" : `Shuffle ${$("reorder").value}% of ${whom()}`],
+	flip: () => [`corrupt flip ${$("flip").value}`, $("flip").value === "0" ? "Stop damaging messages" : `Sneakily damage ${$("flip").value}% of ${whom()}`],
+	flipbad: () => [`corrupt flip-bad ${$("flipbad").value}`, $("flipbad").value === "0" ? "Stop damaging messages" : `Obviously damage ${$("flipbad").value}% of ${whom()}`],
+	bandwidth: () => [`bandwidth ${$("bandwidth").value}`, $("bandwidth").value === "0" ? "Remove the speed limit" : `Limit ${whom()} to ${$("bandwidth").selectedOptions[0].text}`],
+	stall: () => [`stall ${$("stall").value}`, `Freeze ${whom()} for ${$("stall").value} seconds`],
+	intercept: () => ["intercept", `Hold ${whom()} at the router`],
+	releaseall: () => ["release all", "Release every held packet", true],
+	reset: () => ["reset", `Cut the next TCP connection`],
+};
+
+async function send(lines, label) {
+	let data;
+	try {
+		const r = await fetch("/api/do", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({commands: lines})});
+		data = await r.json();
+	} catch (e) {
+		data = {results: [{ok: false, error: "the control panel program is not running"}]};
+	}
+	const results = data.results || [{ok: false, error: data.error}];
+	const failed = results.find((x) => !x.ok);
+	const ms = results.filter((x) => x.ok).map((x) => x.ms).pop();
+	note(label, failed ? `<span class="err">failed: ${esc(failed.error)}</span>` : `router confirmed${ms !== undefined ? ` in ${ms} ms` : ""}`,
+		results.map((x) => x.line).join("  ·  "));
+	refresh();
+	return !failed;
+}
+
+function note(label, outcome, cmds) {
+	const box = $("activity");
+	if (box.querySelector(".empty")) box.innerHTML = "";
+	const row = document.createElement("div");
+	row.innerHTML = `<span class="t">${new Date().toLocaleTimeString()}</span><b>${esc(label)}</b> — ${outcome}<br><span class="mono" style="color:var(--muted)">${esc(cmds)}</span>`;
+	box.prepend(row);
+}
+
+document.querySelectorAll("[data-run]").forEach((b) => b.addEventListener("click", async () => {
+	const name = b.dataset.run;
+	if (name === "reset" && target === "udp") {
+		note("Cut the TCP connection", `<span class="err">pick “All messages” or “TCP only” first: UDP has no connection to cut</span>`, "");
+		return;
+	}
+	const [line, label, noFilter] = ACTIONS[name]();
+	const lines = noFilter ? [line] : [filterLine(), line];
+	if (await send(lines, label) && !noFilter) targetSet = target;
+}));
+$("normal").addEventListener("click", async () => {
+	if (await send(["pass", "filter clear"], "Back to normal: every effect off")) targetSet = "both";
+});
+
+async function holdAction(line, label) { await send([line], label); }
+
+function streamCard(proto, s) {
+	const info = STREAMS[proto];
+	if (!s) return `<h3>${info.title}</h3><div class="what">${info.what}</div><div class="empty">No ${proto.toUpperCase()} messages seen yet.</div>`;
+	const recent = s.recent.map((v) => `<i class="${v === "NO REPORT" ? "LOST" : v}"></i>`).join("");
+	const pad = "<i></i>".repeat(Math.max(0, 60 - s.recent.length));
+	const last20 = s.recent.slice(-20);
+	const lost20 = last20.filter((v) => v === "NO REPORT").length, bad20 = last20.filter((v) => v === "BAD").length;
+	let say;
+	if (s.error) say = `<span class="err">The connection was cut (${esc(s.error)}). A new connection starts in a few seconds.</span>`;
+	else if (!last20.length) say = "Waiting for the first results…";
+	else if (!lost20 && !bad20) say = `<span style="color:var(--good)">All of the last ${last20.length} messages arrived intact.</span>`;
+	else say = `Of the last ${last20.length} messages: ${lost20 ? `<span style="color:var(--lost)">${lost20} never arrived</span>` : ""}${lost20 && bad20 ? ", " : ""}${bad20 ? `<span style="color:var(--bad)">${bad20} arrived damaged</span>` : ""}.`;
+	const t = s.delay_ms === null ? "Travel time: no messages arrived yet." :
+		`Travel time: <b>${s.last_delay_ms} ms</b> for the latest message (average ${s.delay_ms} ms). Unevenness: ${s.jitter_ms ?? 0} ms.`;
+	return `<h3>${info.title}</h3><div class="what">${info.what}</div>
+		<div class="nums">
+			<div class="num good"><b>${s.good}</b><span>arrived intact</span></div>
+			<div class="num bad"><b>${s.bad}</b><span>arrived damaged</span></div>
+			<div class="num lost"><b>${s.lost}</b><span>never arrived</span></div>
+			<div class="num wait"><b>${s.waiting}</b><span>on the way</span></div>
+		</div>
+		<div class="strip">${pad}${recent}</div>
+		<div class="say">${say}</div>
+		<div class="timing">${t}</div>
+		${s.cuts ? `<div class="timing" style="color:var(--muted)">Connection cut ${s.cuts} time${s.cuts > 1 ? "s" : ""} so far${s.error ? "" : "; it reconnected each time"}.</div>` : ""}`;
+}
+
+function activeChips(st) {
+	if (!st.connected) return "";
+	const s = st.settings || {}, chips = [];
+	if (st.mode === "intercept") chips.push(`Holding packets (${(st.held || []).length} waiting)`);
+	if (st.mode === "drop") chips.push("Dropping the next packets");
+	if (st.mode === "stall") chips.push("Frozen");
+	if (st.mode === "reset") chips.push("About to cut the TCP connection");
+	if (s.loss) chips.push(`Losing ${Math.round(s.loss * 100)}%`);
+	if (s.delay_ms) chips.push(`Delay ${s.delay_ms} ms`);
+	if (s.jitter_ms) chips.push(`Uneven delay up to ${s.jitter_ms} ms`);
+	if (s.reorder) chips.push(`Shuffling ${Math.round(s.reorder * 100)}%`);
+	if (s.corrupt) chips.push(`Damaging ${Math.round(s.corrupt * 100)}%`);
+	if (s.bandwidth_kbps) chips.push(`Speed limit ${s.bandwidth_kbps} kbit/s`);
+	if (!chips.length) return `<span class="chip calm">Everything normal: all traffic passes untouched</span>`;
+	const who = targetSet && targetSet !== "both" ? ` <span style="color:var(--muted)">on ${targetSet.toUpperCase()} only</span>` : "";
+	return `<b>Active:</b> ${chips.map((c) => `<span class="chip">${esc(c)}</span>`).join("")}${who}`;
+}
+
+function heldBox(st) {
+	const held = st.held || [];
+	if (!held.length) return st.mode === "intercept" ? `<div class="empty">Holding is on. Packets will appear here as they arrive.</div>` : "";
+	const rows = held.slice(0, 15).map((p) => `<tr><td>#${p.id}</td><td>${esc((p.protocol || "").toUpperCase())}</td>
+		<td class="mono">${esc(p.src)}:${p.src_port} → ${esc(p.dst)}:${p.dst_port}</td><td>${p.length} bytes</td><td>${(p.age_ms / 1000).toFixed(1)} s</td>
+		<td><button data-hold="release ${p.id}">Let through</button> <button data-hold="drop #${p.id}">Throw away</button></td></tr>`).join("");
+	return `<h3 style="margin:0 0 6px">Packets held at the router (${held.length})</h3>
+		<table><tr><th>#</th><th>Type</th><th>From → to</th><th>Size</th><th>Waiting</th><th></th></tr>${rows}</table>
+		${held.length > 15 ? `<div class="empty">…and ${held.length - 15} more.</div>` : ""}`;
+}
+
+function logsBox(st) {
+	if (!st.log_dir) return `<div class="empty">This panel was started without a log folder (use --logs).</div>`;
+	const rows = st.log_files.map((f) => `<tr><td class="mono">${esc(f.name)}</td><td>${f.kb} kB</td><td>${esc(f.what)}</td></tr>`).join("");
+	return `<div>Folder: <code>${esc(st.log_dir)}</code></div>
+		<table style="margin-top:8px"><tr><th>File</th><th>Size</th><th>What is in it</th></tr>${rows}</table>
+		<div class="cmd"><code id="cmp">${esc(st.compare)}</code><button id="copy">Copy</button></div>
+		<div class="empty" style="margin-top:6px">Run that command afterwards for the full analysis and graphs.</div>`;
+}
+
+let logsKey = "";
+async function refresh() {
+	let st;
+	try { st = await (await fetch("/api/state")).json(); }
+	catch (e) { st = {connected: false, error: "The control panel program has stopped.", streams: {}}; }
+	lastState = st;
+	$("active").innerHTML = st.connected ? activeChips(st) : `<span class="err">The router cannot be reached: ${esc(st.error || "")}</span>`;
+	document.querySelectorAll("[data-run], #normal").forEach((b) => b.disabled = !st.connected);
+	$("udp").innerHTML = streamCard("udp", (st.streams || {}).udp);
+	$("tcp").innerHTML = streamCard("tcp", (st.streams || {}).tcp);
+	$("heldbox").innerHTML = heldBox(st);
+	document.querySelectorAll("[data-hold]").forEach((b) => b.addEventListener("click", () =>
+		holdAction(b.dataset.hold, b.dataset.hold.startsWith("release") ? `Let packet ${b.dataset.hold.split(" ")[1]} through` : `Throw away packet ${b.dataset.hold.split("#")[1]}`)));
+	const names = {seen: "packets seen", passed: "passed on", dropped: "thrown away", delayed: "delayed", reordered: "shuffled", stalled: "frozen", throttled: "speed-limited", corrupted: "damaged", reset: "connections cut"};
+	$("counters").innerHTML = st.counters ? Object.entries(names).map(([k, label]) => `<div><b>${st.counters[k] ?? 0}</b>${label}</div>`).join("") : `<div class="empty">—</div>`;
+	const key = JSON.stringify([st.log_dir, (st.log_files || []).map((f) => f.name)]);
+	if (key !== logsKey || st.log_files) {  // sizes change every second; rebuild unless the user is selecting text
+		if (!window.getSelection().toString()) {
+			$("logs").innerHTML = logsBox(st);
+			const copy = $("copy");
+			if (copy) copy.onclick = () => navigator.clipboard.writeText($("cmp").textContent).then(() => copy.textContent = "Copied");
+		}
+		logsKey = key;
+	}
+}
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

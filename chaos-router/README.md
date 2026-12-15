@@ -148,3 +148,20 @@ Full sweep in namespaces (one shared clock, so one-way delay is valid):
 sudo ./scripts/run_experiments.sh                                 # loss 0 5 10 20 30
 sudo SETTING=delay VALUES="0 50 100 200" ./scripts/run_experiments.sh
 ```
+
+## Control panel (GUI) and one-machine live demo
+
+`scripts/live_demo.sh` runs the whole system on one computer: it builds vm1,
+the router and vm2 as network namespaces, starts the router, the vm2 server and
+a steady UDP and TCP stream, and serves a point-and-click control panel.
+
+    sudo ./scripts/live_demo.sh --gui    # control panel only; opens http://127.0.0.1:8080
+    sudo ./scripts/live_demo.sh          # control panel plus the control CLI shell
+
+The panel (`gui/`) needs no installs. It shows, in plain language, how many
+messages on each stream arrived intact, arrived damaged or never arrived, with
+travel time, and has a button for every effect. Every button sends the same
+command the CLI would, through the CLI's own parser. In the CLI, `results`
+prints the same statistics and `logs` lists where this run's logs are
+(`logs/live/` by default). On the VMs, run the panel on the control machine
+with `python gui/gui_server.py --router 10.0.9.1 --logs <folder with the logs>`.

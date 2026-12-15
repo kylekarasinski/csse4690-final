@@ -343,6 +343,25 @@ class RunStatsTests(unittest.TestCase):
 		self.assertEqual((tcp["sent"], tcp["waiting"], tcp["error"]), (1, 1, "Connection reset by peer"))
 		self.assertIsNone(tcp["delay_ms"])
 
+	def test_router_drops_and_tcp_resends(self) -> None:
+		# drop 5 on TCP: three originals and two re-sends dropped, then one merged re-send gets through.
+		import json
+		with tempfile.TemporaryDirectory() as folder:
+			self.write_logs(folder)
+			seg = lambda action, seq, n: {"run": "tcp-1", "proto": "tcp", "action": action, "sport": 4000,
+				"tcp_seq": 1000 + seq, "payload_len": n}
+			router = [seg("passed", 0, 200), seg("dropped", 200, 200), seg("dropped", 400, 200),
+				seg("dropped", 400, 200), seg("dropped", 600, 200), seg("dropped", 200, 600),
+				seg("passed", 200, 600), seg("passed", 800, 200),
+				{"run": "udp-1", "proto": "udp", "action": "dropped"}]
+			(Path(folder) / "router.jsonl").write_text("".join(json.dumps(r) + "\n" for r in router))
+			rows = {r["run"]: r for r in cli.run_stats(folder)}
+			text = "\n".join(cli.stats_lines(folder))
+		self.assertEqual((rows["tcp-1"]["router_dropped"], rows["tcp-1"]["resent"]), (5, 3))
+		self.assertEqual((rows["udp-1"]["router_dropped"], rows["udp-1"]["resent"]), (1, None))
+		self.assertAlmostEqual(rows["udp-1"]["max_delay_ms"], 30.0, places=3)
+		self.assertIn("TCP sent the missing data again", text)
+
 	def test_results_and_logs_commands(self) -> None:
 		with tempfile.TemporaryDirectory() as folder:
 			self.write_logs(folder)

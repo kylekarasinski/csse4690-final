@@ -296,6 +296,23 @@ def run_stats(log_dir: str) -> List[Dict[str, Any]]:
                 delays.setdefault(r["run"], []).append((r["seq"], (r["recv_at"] - r["sent_at"]) * 1000))
             except (KeyError, TypeError):
                 continue
+    # Router side: packets it dropped, and TCP segments that carry data already
+    # sent once (a re-send; TCP often merges several lost segments into one).
+    dropped: Dict[str, int] = {}
+    resent: Dict[str, int] = {}
+    flows: Dict[Any, List[int]] = {}  # source port -> [first seq, highest byte sent]
+    for r in _read_jsonl(os.path.join(log_dir, "router.jsonl")):
+        run = r.get("run")
+        if run not in runs:
+            continue
+        if r.get("action") == "dropped":
+            dropped[run] = dropped.get(run, 0) + 1
+        if r.get("proto") == "tcp" and r.get("payload_len", 0) > 0 and "tcp_seq" in r:
+            flow = flows.setdefault(r.get("sport"), [r["tcp_seq"], 0])
+            start = (r["tcp_seq"] - flow[0]) % (1 << 32)
+            if start < flow[1]:  # counted even if the router dropped this re-send too
+                resent[run] = resent.get(run, 0) + 1
+            flow[1] = max(flow[1], start + r["payload_len"])
     out = []
     for run, st in runs.items():
         v = list(st["verdict"].values())
@@ -306,6 +323,9 @@ def run_stats(log_dir: str) -> List[Dict[str, Any]]:
             "waiting": max(0, st["sent"] - len(v)),  # a message whose send failed still times out as NO REPORT
             "delay_ms": sum(d) / len(d) if d else None,
             "jitter_ms": sum(abs(b - a) for a, b in zip(d, d[1:])) / (len(d) - 1) if len(d) > 1 else None,
+            "max_delay_ms": max(d) if d else None,
+            "router_dropped": dropped.get(run, 0),
+            "resent": resent.get(run, 0) if st["proto"] == "tcp" else None,
             "error": st["error"],
         })
     return out
@@ -315,20 +335,27 @@ def stats_lines(log_dir: str) -> List[str]:
     rows = run_stats(log_dir)
     if not rows:
         return ["no client runs logged in %s yet" % os.path.abspath(log_dir)]
-    out = ["  %-17s %-5s %7s %7s %6s %10s %8s %8s %10s %10s" % (
-        "run", "proto", "sent", "GOOD", "BAD", "NO REPORT", "waiting", "lost %", "delay ms", "jitter ms")]
+    fmt = lambda x: "%.1f" % x if x is not None else "-"
+    out = ["  %-17s %-5s %6s %6s %5s %9s %7s %7s  |  %8s %8s  |  %8s %8s %9s" % (
+        "run", "proto", "sent", "GOOD", "BAD", "NO REPORT", "waiting", "lost %",
+        "dropped", "re-sent", "delay ms", "worst ms", "jitter ms")]
     for r in rows:
         decided = r["sent"] - r["waiting"]
-        out.append("  %-17s %-5s %7d %7d %6d %10d %8d %8s %10s %10s" % (
+        out.append("  %-17s %-5s %6d %6d %5d %9d %7d %7s  |  %8d %8s  |  %8s %8s %9s" % (
             r["run"], r["proto"], r["sent"], r["good"], r["bad"], r["no_report"], r["waiting"],
             "%.1f" % (100.0 * r["no_report"] / decided) if decided else "-",
-            "%.1f" % r["delay_ms"] if r["delay_ms"] is not None else "-",
-            "%.1f" % r["jitter_ms"] if r["jitter_ms"] is not None else "-"))
+            r["router_dropped"], "-" if r["resent"] is None else r["resent"],
+            fmt(r["delay_ms"]), fmt(r["max_delay_ms"]), fmt(r["jitter_ms"])))
+        if r["proto"] == "tcp" and r["router_dropped"] and not r["no_report"]:
+            out.append("      tcp: the router dropped %d packet(s); TCP sent the missing data again (%d time(s)) until it "
+                       "got through, so no message was lost, only delayed (worst %s ms)." % (
+                           r["router_dropped"], r["resent"] or 0, fmt(r["max_delay_ms"])))
         if r["error"]:
             out.append("      %s stream ended: %s" % (r["proto"], r["error"]))
-    out.append("  GOOD = arrived intact; BAD = arrived damaged; NO REPORT = never arrived (lost %); "
-               "waiting = sent, verdict not in yet.")
-    out.append("  delay and jitter are vm1 -> vm2 one-way, over intact messages only.")
+    out.append("  messages (vm1 reports): GOOD = arrived intact; BAD = arrived damaged; NO REPORT = never arrived; "
+               "waiting = no verdict yet.")
+    out.append("  router: dropped = packets it threw away; re-sent = TCP segments sent again after that (UDP never re-sends).")
+    out.append("  delay, worst and jitter: vm1 -> vm2 one-way, over intact messages only.")
     return out
 
 
